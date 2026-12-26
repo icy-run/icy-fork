@@ -10,13 +10,15 @@ use std::fs;
 use std::str::FromStr;
 
 use chrono::{Duration, Utc};
+#[cfg(unix)]
+use icy_store_sqlite::record_erased_recipient_ledger;
 use icy_store_sqlite::{
     ApprovalGrant, AuditHmacKey, AuditRow, AuthStrength, CallOutcome, CanonicalCall,
     DecisionStatus, ERASED_MARKER, ERASED_STAGED_CALL_JSON, ErasureOptions, EventRecord,
     MoneyAmount, SensitivityLevel, SpendRecord, SqliteStore, StagedAction, StagedActionStatus,
     StoreError, TaintState, TrustLevel, Verdict, contains_email_case_insensitive,
     erasure_ledger_path, mask_email_address, open_erasure_ledger_for_append,
-    read_erased_recipient_ledger, record_erased_recipient_ledger,
+    read_erased_recipient_ledger,
 };
 use icy_types::{CanonicalDiff, GrantScope, HeldAction, HeldActionDecision};
 use iso_currency::Currency;

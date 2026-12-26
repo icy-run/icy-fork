@@ -33,11 +33,13 @@ use futures_util::{SinkExt, StreamExt};
 use icy_approve::{sign_approval_decision_frame, verify_auth_challenge};
 use icy_canon::canonical_json_sha256;
 use icy_config::{TelegramConfig, compile_and_verify};
+#[cfg(unix)]
+use icy_local::AUDIT_HMAC_KEY_FILENAME;
 use icy_local::telegram::TelegramChannel;
 use icy_local::{
-    AUDIT_HMAC_KEY_FILENAME, Cli, DeviceKeyPair, Gateway, GatewayOptions, ServerConfig,
-    classify_resource_response_taint, execute_cli, load_audit_hmac_key, load_or_create_admin_token,
-    load_or_generate_audit_hmac_key, run_erase_recipient, serve_on_listener, sha256_token_hex,
+    Cli, DeviceKeyPair, Gateway, GatewayOptions, ServerConfig, classify_resource_response_taint,
+    execute_cli, load_audit_hmac_key, load_or_create_admin_token, load_or_generate_audit_hmac_key,
+    run_erase_recipient, serve_on_listener, sha256_token_hex,
 };
 use icy_store_sqlite::{
     ERASED_MARKER, ERASED_STAGED_CALL_JSON, SpendRecord, SqliteStore, StagedAction,

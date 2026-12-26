@@ -1277,7 +1277,7 @@ async fn replay_handles_masked_emails_target_hmacs_and_recipient_erasure() {
     let db_path = dir.path().join("replay-masked-erasure.db");
     let store = SqliteStore::open(&db_path).await.expect("open db");
 
-    let audit_key = icy_store_sqlite::AuditHmacKey::from_bytes([0x53u8; 32]);
+    let audit_key = icy_local::generate_audit_hmac_key();
     let alice = "alice@replay-masked.example";
     let alice_hmac = audit_key.hmac_recipient(alice);
     let masked_alice = icy_store_sqlite::mask_email_address(alice);

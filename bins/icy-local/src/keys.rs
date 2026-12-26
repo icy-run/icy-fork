@@ -121,9 +121,7 @@ pub fn load_or_create_admin_token(dir: &Path) -> LocalResult<String> {
 /// Generates a fresh 256-bit [`AuditHmacKey`] from the OS CSPRNG.
 #[must_use]
 pub fn generate_audit_hmac_key() -> AuditHmacKey {
-    let mut raw = [0u8; 32];
-    rand::rng().fill_bytes(&mut raw);
-    AuditHmacKey::from_bytes(raw)
+    AuditHmacKey::from_bytes(rand::random())
 }
 
 /// Loads the `0600` (owner-only) local [`AuditHmacKey`] from `dir/audit-hmac.key`, or `None` if
