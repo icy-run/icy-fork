@@ -2219,6 +2219,7 @@ dependencies = [
  "icy-receipt",
  "icy-types",
  "iso_currency",
+ "rand 0.10.5",
  "rust_decimal",
  "serde",
  "serde_json",

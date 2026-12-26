@@ -4394,7 +4394,7 @@ mod tests {
 
     #[test]
     fn audit_hmac_key_debug_is_redacted_and_differs_from_unsalted_sha256() {
-        let key = AuditHmacKey::from_bytes([0x42; 32]);
+        let key = AuditHmacKey::from_bytes(rand::random());
         assert_eq!(format!("{key:?}"), "AuditHmacKey(<REDACTED>)");
         let unsalted: [u8; 32] = Sha256::digest(br#"{"email":"alice@example.test"}"#).into();
         let keyed = key.hmac_audit_args(&unsalted);

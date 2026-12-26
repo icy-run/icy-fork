@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 use chrono::{Duration, Utc};
 #[cfg(unix)]
@@ -29,7 +30,8 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 fn test_key() -> AuditHmacKey {
-    AuditHmacKey::from_bytes([0x5a; 32])
+    static KEY: LazyLock<AuditHmacKey> = LazyLock::new(|| AuditHmacKey::from_bytes(rand::random()));
+    KEY.clone()
 }
 
 fn make_canonical_call(tool: &str, args: serde_json::Value) -> CanonicalCall {
