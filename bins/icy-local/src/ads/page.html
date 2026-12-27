@@ -332,6 +332,38 @@
     return td;
   }
 
+  function formatCents(cents) {
+    if (typeof cents !== "number" || !Number.isFinite(cents)) {
+      return "(unknown)";
+    }
+    var neg = cents < 0 ? "-" : "";
+    var abs = Math.abs(Math.trunc(cents));
+    var major = Math.floor(abs / 100);
+    var minor = String(abs % 100).padStart(2, "0");
+    return neg + "$" + major + "." + minor;
+  }
+
+  function summarizeStageAmounts(item) {
+    var parts = [];
+    if (typeof item.current_amount_cents === "number" && typeof item.new_amount_cents === "number") {
+      parts.push("amount: " + formatCents(item.current_amount_cents) + " -> " + formatCents(item.new_amount_cents));
+    }
+    if (typeof item.highest_bid_cents === "number") {
+      parts.push("highest possible bid: " + formatCents(item.highest_bid_cents));
+    }
+    if (item.bid_settings && item.bid_settings.bid_strategy) {
+      parts.push("strategy: " + String(item.bid_settings.bid_strategy));
+    }
+    if (typeof item.rule_budget_cents === "number") {
+      var ruleText = "budget rule value: " + formatCents(item.rule_budget_cents);
+      if (typeof item.projected_rule_budget_cents === "number") {
+        ruleText += " (projected effective: " + formatCents(item.projected_rule_budget_cents) + ")";
+      }
+      parts.push(ruleText);
+    }
+    return parts.join(" | ");
+  }
+
   function summarizeArgs(canonicalArgsJson) {
     try {
       var parsed = JSON.parse(canonicalArgsJson);
@@ -401,11 +433,18 @@
       var argsDiv = document.createElement("div");
       argsDiv.className = "mono muted";
       argsDiv.textContent = summarizeArgs(item.canonical_args_json);
+      var amountsText = summarizeStageAmounts(item);
+      changeTd.appendChild(toolDiv);
+      changeTd.appendChild(argsDiv);
+      if (amountsText) {
+        var amountsDiv = document.createElement("div");
+        amountsDiv.className = "mono";
+        amountsDiv.textContent = amountsText;
+        changeTd.appendChild(amountsDiv);
+      }
       var chalDiv = document.createElement("div");
       chalDiv.className = "mono muted";
       chalDiv.textContent = "challenge: " + String(item.challenge_sha256 || "");
-      changeTd.appendChild(toolDiv);
-      changeTd.appendChild(argsDiv);
       changeTd.appendChild(chalDiv);
       tr.appendChild(changeTd);
 
@@ -432,6 +471,27 @@
       });
 
       actWrap.appendChild(approveBtn);
+      if (item.totp_allowed === true) {
+        var totpInput = document.createElement("input");
+        totpInput.type = "text";
+        totpInput.inputMode = "numeric";
+        totpInput.maxLength = 6;
+        totpInput.placeholder = "6-digit code";
+        totpInput.style.width = "110px";
+        var totpBtn = document.createElement("button");
+        totpBtn.type = "button";
+        totpBtn.textContent = "Approve (Code)";
+        totpBtn.addEventListener("click", function () {
+          handleApproveStageTotp(item.stage_id, item.challenge_sha256, totpInput.value.trim());
+        });
+        actWrap.appendChild(totpInput);
+        actWrap.appendChild(totpBtn);
+      } else {
+        var keyNote = document.createElement("span");
+        keyNote.className = "muted";
+        keyNote.textContent = "Security key required";
+        actWrap.appendChild(keyNote);
+      }
       actWrap.appendChild(rejectBtn);
       actTd.appendChild(actWrap);
       tr.appendChild(actTd);
@@ -532,6 +592,30 @@
       await refreshAll();
     } catch (err) {
       logLine("Approve failed for " + stageId + ": " + err.message);
+    }
+  }
+
+  async function handleApproveStageTotp(stageId, challengeSha256, code) {
+    try {
+      var approverId = requireApproverId();
+      if (!code) {
+        throw new Error("Enter the 6-digit code first.");
+      }
+      var result = await apiJson(
+        "POST",
+        "/v1/ads/stages/" + encodeURIComponent(stageId) + "/approve",
+        {
+          method: "totp",
+          approver_id: approverId,
+          code: code,
+          challenge_sha256: challengeSha256
+        }
+      );
+      var receiptId = result && result.payload ? result.payload.receipt_id : "";
+      logLine("Approved decrease stage " + stageId + " with 6-digit code" + (receiptId ? " (receipt " + receiptId + ")" : "."));
+      await refreshAll();
+    } catch (err) {
+      logLine("Code approval failed for " + stageId + ": " + err.message);
     }
   }
 

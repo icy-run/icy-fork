@@ -24,9 +24,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::Args;
 use icy_guard::{
-    AdsAction, AdsEntityType, FIDO2_RP_ID, NoncePurpose, PolicyTier, StageStatus,
-    approval_signing_preimage, canonical_jcs_sha256, compute_approval_challenge_sha256,
-    policy_reload_signing_preimage, sha256_32, unfreeze_signing_preimage,
+    AdsAction, AdsEntityType, CampaignBidSettings, FIDO2_RP_ID, NoncePurpose, PolicyTier,
+    StageSeenValues, StageStatus, approval_signing_preimage, canonical_jcs_sha256,
+    compute_stage_challenge_sha256, policy_reload_signing_preimage, sha256_32,
+    unfreeze_signing_preimage,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,9 @@ pub struct AdsApproveUsbArgs {
     /// Admin password for the loopback gateway (defaults to `ICY_ADMIN_TOKEN` or saved `admin.token`).
     #[arg(long, env = "ICY_ADMIN_TOKEN")]
     pub admin_token: Option<String>,
+    /// Approve a budget or bid DECREASE with a 6-digit TOTP code (refused for increases).
+    #[arg(long, default_value_t = false)]
+    pub totp: bool,
 }
 
 /// Staged outbox item payload returned by `GET /v1/ads/stages/{id}`.
@@ -107,6 +111,39 @@ pub struct StageDetailView {
     /// Optional requested new amount in integer cents; extracted from `canonical_args_json` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_amount_cents: Option<i64>,
+    /// Highest possible effective bid in cents captured at staging time (for bid changes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highest_bid_cents: Option<i64>,
+    /// Live `monetaryBudget.ruleValue` in cents captured at staging time (when a budget rule is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_budget_cents: Option<i64>,
+    /// Projected effective daily budget in cents when a budget rule is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_rule_budget_cents: Option<i64>,
+    /// Live campaign `optimizations.bidSettings` captured at staging time (for bid changes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bid_settings: Option<CampaignBidSettings>,
+    /// Whether this staged change is a strict decrease (`new_amount_cents < current_amount_cents`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_decrease: Option<bool>,
+    /// Whether 6-digit TOTP approval is offered (`true` only for strict decreases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_allowed: Option<bool>,
+}
+
+impl StageDetailView {
+    /// Returns `true` strictly when both current and new amounts are known and `new < current`.
+    #[must_use]
+    pub fn is_strict_decrease(&self) -> bool {
+        let inferred = infer_entity_and_new_amount(self);
+        let new_cents = self.new_amount_cents.or(inferred.new_amount_cents);
+        match (self.current_amount_cents, new_cents) {
+            (Some(cur), Some(new)) if cur > 0 && new > 0 => {
+                new < cur && self.totp_allowed != Some(false)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Request sent to `POST /v1/ads/nonces` to obtain a fresh 32-byte single-use nonce.
@@ -317,9 +354,28 @@ pub fn usb_unavailable_guidance(gateway_url: &str, is_windows: bool) -> LocalErr
 }
 
 /// Runs `icy ads approve <stage_id> --approver <id>` using the default platform USB signer and
-/// echo-less terminal PIN prompt.
+/// echo-less terminal PIN prompt (or 6-digit TOTP when `--totp` is passed for a decrease).
 pub async fn run_ads_approve_usb(args: AdsApproveUsbArgs) -> LocalResult<String> {
     validate_loopback_gateway_url(&args.gateway_url)?;
+
+    if args.totp {
+        let mut stderr = std::io::stderr();
+        #[cfg(all(unix, not(target_os = "wasi")))]
+        {
+            return run_ads_approve_totp_with_deps(&args, &mut stderr, || {
+                prompt_pin_without_echo("6-digit TOTP code: ")
+            })
+            .await;
+        }
+        #[cfg(not(all(unix, not(target_os = "wasi"))))]
+        {
+            let _ = &mut stderr;
+            return Err(LocalError::Cli(
+                "interactive TOTP entry is not supported on this platform; use the browser page at http://localhost:8737/ads"
+                    .to_owned(),
+            ));
+        }
+    }
 
     #[cfg(windows)]
     {
@@ -340,6 +396,104 @@ pub async fn run_ads_approve_usb(args: AdsApproveUsbArgs) -> LocalResult<String>
         })
         .await
     }
+}
+
+/// Request payload posted to `POST /v1/ads/stages/{id}/approve` for TOTP decrease approvals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TotpStageApproveBody {
+    /// Always `"totp"`.
+    pub method: String,
+    /// Enrolled approver identifier.
+    pub approver_id: String,
+    /// 6-digit RFC 6238 TOTP code.
+    pub code: String,
+    /// Independently verified stage challenge digest.
+    pub challenge_sha256: String,
+}
+
+/// Core testable implementation of `icy ads approve --totp` (Item E: refuses increases before
+/// prompting for a 6-digit code; only allows verified decreases).
+pub async fn run_ads_approve_totp_with_deps<W, F>(
+    args: &AdsApproveUsbArgs,
+    display: &mut W,
+    prompt_code: F,
+) -> LocalResult<String>
+where
+    W: Write,
+    F: FnOnce() -> LocalResult<Zeroizing<String>>,
+{
+    let base_url = validate_loopback_gateway_url(&args.gateway_url)?;
+    validate_path_segment("stage_id", &args.stage_id)?;
+    validate_approver_id(&args.approver_id).map_err(|e| LocalError::Cli(e.to_string()))?;
+
+    let admin_token = resolve_admin_token(args)?;
+    let client = build_loopback_http_client()?;
+
+    let stage_url = join_path(&base_url, &format!("/v1/ads/stages/{}", args.stage_id))?;
+    let mut stage_req = client.get(stage_url);
+    if let Some(tok) = admin_token.as_deref() {
+        stage_req = stage_req.header(http::header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let stage_resp = stage_req.send().await?;
+    if !stage_resp.status().is_success() {
+        let status = stage_resp.status();
+        let body = stage_resp.text().await.unwrap_or_default();
+        return Err(LocalError::Cli(format!(
+            "failed to fetch stage item ({status}): {body}"
+        )));
+    }
+    let stage: StageDetailView = stage_resp.json().await?;
+
+    if stage.stage_id != args.stage_id {
+        return Err(LocalError::Cli(
+            "gateway returned mismatched stage_id (fail-closed)".to_owned(),
+        ));
+    }
+    if stage.status != StageStatus::Pending {
+        return Err(LocalError::Cli(format!(
+            "stage item '{}' is not PENDING (status: {})",
+            stage.stage_id, stage.status
+        )));
+    }
+    let _ = verify_and_recompute_stage_challenge(&stage)?;
+
+    if !stage.is_strict_decrease() {
+        return Err(LocalError::Cli(
+            "6-digit TOTP codes are only permitted for budget or bid decreases; approve this increase with a hardware security key"
+                .to_owned(),
+        ));
+    }
+
+    write_stage_summary(display, &stage)?;
+    display.flush()?;
+
+    let code = prompt_code()?;
+    let approve_url = join_path(
+        &base_url,
+        &format!("/v1/ads/stages/{}/approve", args.stage_id),
+    )?;
+    let approve_body = TotpStageApproveBody {
+        method: "totp".to_owned(),
+        approver_id: args.approver_id.clone(),
+        code: code.as_str().to_owned(),
+        challenge_sha256: stage.challenge_sha256,
+    };
+    drop(code);
+
+    let mut approve_req = client.post(approve_url).json(&approve_body);
+    if let Some(tok) = admin_token.as_deref() {
+        approve_req = approve_req.header(http::header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let approve_resp = approve_req.send().await?;
+    let status = approve_resp.status();
+    let body = approve_resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(LocalError::Cli(format!(
+            "approval rejected ({status}): {body}"
+        )));
+    }
+    Ok(body)
 }
 
 /// Core testable implementation of `icy ads approve` accepting an injected [`UsbFido2Signer`],
@@ -553,9 +707,10 @@ fn sign_control_preimage_usb(
 }
 
 /// Independently recomputes `canonical_args_sha256` from `canonical_args_json` and
-/// `challenge_sha256` from `(stage_id, canonical_args_sha256, policy_bundle_sha256)`.
+/// `challenge_sha256` from `(stage_id, canonical_args_sha256, policy_bundle_sha256, seen_values)`.
 ///
-/// Fails closed if either digest disagrees with the gateway's response.
+/// Fails closed if required live seen values are missing or if either digest disagrees with the
+/// gateway's response.
 pub fn verify_and_recompute_stage_challenge(stage: &StageDetailView) -> LocalResult<[u8; 32]> {
     let parsed_args: serde_json::Value =
         serde_json::from_str(&stage.canonical_args_json).map_err(|e| {
@@ -572,10 +727,32 @@ pub fn verify_and_recompute_stage_challenge(stage: &StageDetailView) -> LocalRes
         ));
     }
 
-    let recomputed_challenge = compute_approval_challenge_sha256(
+    let current_amount_cents = stage
+        .current_amount_cents
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            LocalError::Cli(
+                "stage item missing valid current_amount_cents (refusing to sign)".to_owned(),
+            )
+        })?;
+    if AdsAction::from_tool_name(&stage.tool_name) == Some(AdsAction::UpdateTargetBid)
+        && stage.highest_bid_cents.is_none_or(|v| v <= 0)
+    {
+        return Err(LocalError::Cli(
+            "staged bid item missing valid highest_bid_cents (refusing to sign)".to_owned(),
+        ));
+    }
+    let seen = StageSeenValues {
+        current_amount_cents,
+        highest_bid_cents: stage.highest_bid_cents,
+        rule_budget_cents: stage.rule_budget_cents,
+    };
+
+    let recomputed_challenge = compute_stage_challenge_sha256(
         &stage.stage_id,
         &recomputed_args_sha256,
         &stage.policy_bundle_sha256,
+        &seen,
     );
     if recomputed_challenge != stage.challenge_sha256 {
         return Err(LocalError::Cli(
@@ -638,6 +815,28 @@ pub fn write_stage_summary<W: Write>(out: &mut W, stage: &StageDetailView) -> Lo
         sanitize_terminal_text(entity_id)
     )?;
     writeln!(out, "  Amount:      {old_amount} -> {new_amount}")?;
+    if let Some(highest) = stage.highest_bid_cents {
+        writeln!(out, "  Highest bid: {}", format_cents(highest))?;
+    }
+    if let Some(settings) = &stage.bid_settings {
+        writeln!(
+            out,
+            "  Bid rules:   {}",
+            sanitize_terminal_text(&settings.summary())
+        )?;
+    }
+    if let Some(rule_budget) = stage.rule_budget_cents {
+        writeln!(out, "  Rule budget: {}", format_cents(rule_budget))?;
+    }
+    if let Some(projected_rule) = stage.projected_rule_budget_cents {
+        writeln!(out, "  Effective:   {}", format_cents(projected_rule))?;
+    }
+    if !stage.is_strict_decrease() {
+        writeln!(
+            out,
+            "  Approval:    security key required (increase; 6-digit codes not permitted)"
+        )?;
+    }
     writeln!(
         out,
         "  Challenge:   {}",

@@ -44,9 +44,9 @@ use icy_config::compile_and_verify;
 use icy_guard::fido2::{AUTH_DATA_FLAG_UP, AUTH_DATA_FLAG_UV};
 use icy_guard::{
     AttemptStatus, ERROR_CODE_ADS_ACTION_STAGED, FIDO2_RP_ID, Fido2CredentialRecord,
-    MutationAttemptRow, NoncePurpose, PolicyTier, SignedSpendReceipt, StageOutboxRow, StageStatus,
-    canonical_jcs_sha256, compute_approval_challenge_sha256, compute_unfreeze_signing_digest,
-    sha256_32,
+    MutationAttemptRow, NoncePurpose, PolicyTier, SignedSpendReceipt, StageOutboxRow,
+    StageSeenValues, StageStatus, canonical_jcs_sha256, compute_stage_challenge_sha256,
+    compute_unfreeze_signing_digest, sha256_32,
 };
 use icy_local::ads::token::{LwaTokenManager, MapEnvLookup};
 use icy_local::ads::totp::generate_totp_code;
@@ -351,7 +351,13 @@ async fn handle_fake_amazon_mcp(
                                             "monetaryBudget": { "value": format_cents_decimal(cents) }
                                         }
                                     }
-                                }]
+                                }],
+                                "optimizations": {
+                                    "bidSettings": {
+                                        "bidStrategy": "MANUAL",
+                                        "bidAdjustments": {}
+                                    }
+                                }
                             });
                             if let Some(pid) = portfolio {
                                 obj["portfolioId"] = json!(pid);
@@ -900,6 +906,7 @@ allowed_portfolio_ids = ["{ALLOWED_PORTFOLIO_ID}"]
 min_daily_budget_cents = 100
 max_daily_budget_cents = 50000
 max_cpc_cents = 300
+max_account_budget_increase_24h_cents = 500000
 
 [amazon_ads.agents.ppc-bot]
 group = "ppc_optimizer"
@@ -1052,12 +1059,13 @@ async fn e2e_auto_staged_totp_webauthn_usb_audit_and_offline_verify() {
     assert_eq!(h.amazon.state.target_bid_cents("tgt-1"), 110);
     assert_eq!(h.amazon.state.write_call_count(), 2);
 
-    // 2a. Staged budget change (+50%: $110 -> $165) -> ICY_ACTION_STAGED + stage_id, approved by TOTP.
+    // 2a. Staged budget DECREASE (-45.46%: $110 -> $60, outside -30% auto band) -> ICY_ACTION_STAGED,
+    //     approved by TOTP (Item E allows TOTP only for decreases).
     let staged_budget = h
         .mcp_call(
             BOT_TOKEN,
             "campaign_management-update_campaign_budget",
-            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 165.0),
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 60.0),
         )
         .await;
     assert_eq!(
@@ -1127,9 +1135,10 @@ async fn e2e_auto_staged_totp_webauthn_usb_audit_and_offline_verify() {
     let detail: Value = detail_resp.json().await.unwrap();
     let challenge_totp = detail["challenge_sha256"].as_str().unwrap().to_owned();
     assert_eq!(detail["current_amount_cents"], 11_000);
-    assert_eq!(detail["new_amount_cents"], 16_500);
+    assert_eq!(detail["new_amount_cents"], 6_000);
+    assert_eq!(detail["totp_allowed"], true);
 
-    // Approve via TOTP.
+    // Approve decrease via TOTP.
     let now_unix = Utc::now().timestamp() as u64;
     let totp_code = generate_totp_code(totp_secret, now_unix).expect("totp code");
     let (status, totp_receipt_val) = h
@@ -1158,27 +1167,24 @@ async fn e2e_auto_staged_totp_webauthn_usb_audit_and_offline_verify() {
         totp_receipt.payload.approval.as_ref().unwrap().method,
         "totp"
     );
-    assert_eq!(h.amazon.state.campaign_budget_cents("camp-1"), 16_500);
+    assert_eq!(h.amazon.state.campaign_budget_cents("camp-1"), 6_000);
     assert_eq!(h.amazon.state.write_call_count(), 3);
 
-    // 2b. Replayed TOTP code on a newly staged item sends NOTHING (409 Conflict).
-    let staged_replay = h
+    // 2b. Replayed TOTP code on a newly staged decrease ($60 -> $30) sends NOTHING (409 Conflict).
+    let staged_replay_dec = h
         .mcp_call(
             BOT_TOKEN,
             "campaign_management-update_campaign_budget",
-            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 200.0),
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 30.0),
         )
         .await;
-    let stage_id_webauthn = staged_replay["error"]["data"]["stage_id"]
+    let stage_id_replay = staged_replay_dec["error"]["data"]["stage_id"]
         .as_str()
         .expect("stage_id")
         .to_owned();
-    let detail_wa: Value = h
+    let detail_replay: Value = h
         .http
-        .get(format!(
-            "{}/v1/ads/stages/{stage_id_webauthn}",
-            h.base_url()
-        ))
+        .get(format!("{}/v1/ads/stages/{stage_id_replay}", h.base_url()))
         .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
         .send()
         .await
@@ -1186,16 +1192,19 @@ async fn e2e_auto_staged_totp_webauthn_usb_audit_and_offline_verify() {
         .json()
         .await
         .unwrap();
-    let challenge_wa = detail_wa["challenge_sha256"].as_str().unwrap().to_owned();
+    let challenge_replay = detail_replay["challenge_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let (replay_status, _) = h
         .approve_stage_raw(
-            &stage_id_webauthn,
+            &stage_id_replay,
             json!({
                 "method": "totp",
                 "approver_id": "totp-op",
                 "code": totp_code,
-                "challenge_sha256": challenge_wa,
+                "challenge_sha256": challenge_replay,
             }),
         )
         .await;
@@ -1210,7 +1219,18 @@ async fn e2e_auto_staged_totp_webauthn_usb_audit_and_offline_verify() {
         "replay must send nothing"
     );
 
-    // 2c. Approve that staged budget change via browser WebAuthn hardware key.
+    // 2c. Stage a budget increase ($60 -> $110, +83.34%) and approve via browser WebAuthn hardware key.
+    let staged_inc = h
+        .mcp_call(
+            BOT_TOKEN,
+            "campaign_management-update_campaign_budget",
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 110.0),
+        )
+        .await;
+    let stage_id_webauthn = staged_inc["error"]["data"]["stage_id"]
+        .as_str()
+        .expect("stage_id")
+        .to_owned();
     let wa_nonce = h
         .issue_nonce(NoncePurpose::StageApprove, &stage_id_webauthn, "hw-op")
         .await;
@@ -1242,7 +1262,7 @@ async fn e2e_auto_staged_totp_webauthn_usb_audit_and_offline_verify() {
             .client_data_json_b64url
             .is_some()
     );
-    assert_eq!(h.amazon.state.campaign_budget_cents("camp-1"), 20_000);
+    assert_eq!(h.amazon.state.campaign_budget_cents("camp-1"), 11_000);
     assert_eq!(h.amazon.state.write_call_count(), 4);
 
     // 2d. Staged target bid update (2nd bid update within 24h -> staged!) approved via USB CTAP2 helper!
@@ -1270,6 +1290,7 @@ async fn e2e_auto_staged_totp_webauthn_usb_audit_and_offline_verify() {
         gateway_url: h.base_url(),
         key_dir: Some(h.home_dir.clone()),
         admin_token: Some(ADMIN_TOKEN.to_owned()),
+        totp: false,
     };
     let usb_out = run_ads_approve_usb_with_deps(&usb_args, &hw_key, &mut usb_display, || {
         Ok(Zeroizing::new(String::new()))
@@ -1752,7 +1773,8 @@ async fn e2e_freeze_stock_drop_and_live_budget_change_between_staging_and_approv
     );
     assert_eq!(h.amazon.state.write_call_count(), 0);
 
-    // Restore stock, but drop live Amazon budget from $100 to $50 so $50 -> $180 (+260%) exceeds stage +100%.
+    // Restore stock, but drop live Amazon budget from $100 to $50 -> Item D refuses (409 Conflict)
+    // because live budget no longer matches what the approver saw!
     write_context_file(&h.context_path, 30, true, 40);
     h.amazon.state.set_campaign_budget_cents("camp-1", 5_000);
     let n3 = h
@@ -1764,7 +1786,11 @@ async fn e2e_freeze_stock_drop_and_live_budget_change_between_staging_and_approv
         &n3.nonce_b64url,
     );
     let (s3, body3) = h.approve_stage_raw(&stage_id, p3).await;
-    assert_eq!(s3, StatusCode::FORBIDDEN, "{body3}");
+    assert_eq!(s3, StatusCode::CONFLICT, "{body3}");
+    assert!(
+        body3.to_string().contains("stage this change again"),
+        "expected stage-again guidance in {body3}"
+    );
     assert_eq!(
         h.gateway
             .store()
@@ -1869,6 +1895,7 @@ async fn e2e_timeout_unknown_and_crash_startup_recovery() {
             entity_type: icy_guard::AdsEntityType::Campaign,
             entity_id: "camp-1".to_owned(),
             delta_bps: 500,
+            delta_cents: 500,
             canonical_args_json: crash_args_json.clone(),
             canonical_args_sha256: crash_args_sha.clone(),
             policy_bundle_sha256: bundle_meta.policy_bundle_sha256.clone(),
@@ -1886,10 +1913,16 @@ async fn e2e_timeout_unknown_and_crash_startup_recovery() {
 
     // 4b. Staged APPROVED + IN_FLIGHT attempt left behind by crash.
     let crash_stage_id = Uuid::now_v7().to_string();
-    let crash_challenge = compute_approval_challenge_sha256(
+    let crash_seen = StageSeenValues {
+        current_amount_cents: 11_000,
+        highest_bid_cents: None,
+        rule_budget_cents: None,
+    };
+    let crash_challenge = compute_stage_challenge_sha256(
         &crash_stage_id,
         &crash_args_sha,
         &bundle_meta.policy_bundle_sha256,
+        &crash_seen,
     );
     h.gateway
         .store()
@@ -1907,6 +1940,10 @@ async fn e2e_timeout_unknown_and_crash_startup_recovery() {
             policy_bundle_sha256: bundle_meta.policy_bundle_sha256.clone(),
             schema_sha256: bundle_meta.schema_sha256.clone(),
             matched_policy_ids_json: "[\"stage-permit-elevated-budget-update\"]".to_owned(),
+            staged_current_amount_cents: crash_seen.current_amount_cents,
+            staged_highest_bid_cents: crash_seen.highest_bid_cents,
+            staged_rule_budget_cents: crash_seen.rule_budget_cents,
+            staged_bid_settings_json: None,
             challenge_sha256: crash_challenge.clone(),
             status: StageStatus::Pending,
             created_at_utc: now_str.clone(),
@@ -1925,6 +1962,7 @@ async fn e2e_timeout_unknown_and_crash_startup_recovery() {
         challenge_sha256: crash_challenge,
         fido2: None,
         totp_window_unix: Some(1_700_000_000),
+        seen_values: Some(crash_seen),
     })
     .unwrap();
     h.gateway
@@ -1945,6 +1983,7 @@ async fn e2e_timeout_unknown_and_crash_startup_recovery() {
                 entity_type: icy_guard::AdsEntityType::Campaign,
                 entity_id: "camp-1".to_owned(),
                 delta_bps: 700,
+                delta_cents: 1_000,
                 canonical_args_json: crash_args_json,
                 canonical_args_sha256: crash_args_sha,
                 policy_bundle_sha256: bundle_meta.policy_bundle_sha256,

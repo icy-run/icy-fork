@@ -21,6 +21,10 @@ use axum::routing::{any, post};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use icy_canon::{Ring0Canonicalizer, UrlGuard, UrlGuardPolicy};
 use icy_config::parse_config;
+use icy_guard::bid_cap::{
+    AudienceBidAdjustment, BidStrategy, CampaignBidSettings, CreativeBidAdjustment,
+    PlacementBidAdjustment,
+};
 use icy_guard::{
     AmazonAdsClient, CampaignRetailState, GuardError, LiveCampaignBudget, LiveTargetBid,
     MAX_SAFE_MONEY_CENTS, RetailContextSource, TargetRetailState, UpstreamWriteOutcome, sha256_hex,
@@ -1117,6 +1121,7 @@ async fn live_budget_and_bid_reads_strict_parsing() {
             profile_id: PROFILE_ID.to_owned(),
             portfolio_id: Some("port-1".to_owned()),
             current_budget_cents: 12_345,
+            current_rule_budget_cents: None,
         }
     );
     let calls = ads_srv.tool_calls();
@@ -1159,6 +1164,18 @@ async fn live_budget_and_bid_reads_strict_parsing() {
         body: sse_body.into_bytes(),
         delay: Duration::ZERO,
     });
+    // get_target_bid also reads the parent campaign's optimizations.bidSettings.
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "campaigns": [{
+            "campaignId": "camp-sb",
+            "optimizations": {
+                "bidSettings": {
+                    "bidStrategy": "MANUAL",
+                    "bidAdjustments": {}
+                }
+            }
+        }]
+    })));
     let bid = client
         .get_target_bid("acme", PROFILE_ID, ADVERTISER_ACCOUNT_ID, "tgt-1")
         .await
@@ -1168,8 +1185,10 @@ async fn live_budget_and_bid_reads_strict_parsing() {
         LiveTargetBid {
             target_id: "tgt-1".to_owned(),
             campaign_id: "camp-sb".to_owned(),
+            ad_group_id: None,
             profile_id: PROFILE_ID.to_owned(),
             current_bid_cents: 75,
+            bid_settings: Some(CampaignBidSettings::manual_no_adjustments()),
         }
     );
 
@@ -1246,6 +1265,14 @@ async fn live_budget_and_bid_reads_strict_parsing() {
             "result": { "content": [{ "type": "text", "text": exact_max_text }] }
         }),
     ));
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "campaigns": [{
+            "campaignId": "c1",
+            "optimizations": {
+                "bidSettings": { "bidStrategy": "MANUAL" }
+            }
+        }]
+    })));
     let max_bid = client
         .get_target_bid("acme", PROFILE_ID, ADVERTISER_ACCOUNT_ID, "t-max")
         .await
@@ -2230,4 +2257,333 @@ max_cpc_cents = 300
     );
     assert_eq!(acme_srv.requests().len(), 1);
     assert_eq!(beta_srv.requests().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Amazon published schema checks: ruleValue, AD_GROUP targets, bidSettings, HTTP 207
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn amazon_schema_budget_rule_value_and_malformed_rule_value() {
+    let dir = TempDir::new().expect("tempdir");
+    let lwa = FakeLwaServer::start(3600).await;
+    let ads_srv = FakeMcpServer::start(default_ads_tools(), Some(ACCESS_TOKEN_1.to_owned())).await;
+    let ctx_path = dir.path().join("ctx.json");
+    let cfg = build_test_config(&ads_srv.url, None, ctx_path.to_str().unwrap());
+    let ads_cfg = cfg.amazon_ads.as_ref().unwrap();
+    let url_guard = Arc::new(UrlGuard::new(UrlGuardPolicy::default()).unwrap());
+    let token_mgr = Arc::new(
+        LwaTokenManager::with_options(ads_cfg, &lwa.url, default_env(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    let client =
+        HttpAmazonAdsClient::from_config(&cfg, token_mgr, url_guard, Duration::from_secs(5))
+            .unwrap();
+
+    // Valid monetaryBudget.ruleValue per SPCampaigns.json.
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "campaigns": [{
+            "campaignId": "camp-rule",
+            "portfolioId": "port-1",
+            "budgets": [{
+                "budgetType": "MONETARY",
+                "recurrenceTimePeriod": "DAILY",
+                "budgetValue": {
+                    "monetaryBudgetValue": {
+                        "monetaryBudget": {
+                            "value": 100.0,
+                            "ruleValue": 150.25,
+                            "currencyCode": "USD"
+                        }
+                    }
+                }
+            }]
+        }]
+    })));
+    let budget = client
+        .get_campaign_budget("acme", PROFILE_ID, ADVERTISER_ACCOUNT_ID, "camp-rule")
+        .await
+        .expect("campaign with ruleValue parses");
+    assert_eq!(budget.current_budget_cents, 10_000);
+    assert_eq!(budget.current_rule_budget_cents, Some(15_025));
+
+    // Malformed ruleValue (0, negative, 3 decimals, string) fails closed.
+    for (idx, bad_rv) in [json!(0), json!(-50), json!(150.123), json!("150.00")]
+        .into_iter()
+        .enumerate()
+    {
+        ads_srv.push_call_reply(mcp_text_reply(json!({
+            "campaigns": [{
+                "campaignId": "camp-rule",
+                "budgets": [{
+                    "budgetType": "MONETARY",
+                    "recurrenceTimePeriod": "DAILY",
+                    "budgetValue": {
+                        "monetaryBudgetValue": {
+                            "monetaryBudget": { "value": 100.0, "ruleValue": bad_rv }
+                        }
+                    }
+                }]
+            }]
+        })));
+        assert!(
+            client
+                .get_campaign_budget("acme", PROFILE_ID, ADVERTISER_ACCOUNT_ID, "camp-rule")
+                .await
+                .is_err(),
+            "malformed ruleValue #{idx} must fail closed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn amazon_schema_ad_group_target_resolves_campaign_and_validates_bid_settings() {
+    let dir = TempDir::new().expect("tempdir");
+    let lwa = FakeLwaServer::start(3600).await;
+    let ads_srv = FakeMcpServer::start(
+        vec![
+            json!({"name": "campaign_management-query_campaign", "description": "q", "inputSchema": {"type": "object"}}),
+            json!({"name": "campaign_management-query_ad_group", "description": "q", "inputSchema": {"type": "object"}}),
+            json!({"name": "campaign_management-query_target", "description": "q", "inputSchema": {"type": "object"}}),
+        ],
+        Some(ACCESS_TOKEN_1.to_owned()),
+    )
+    .await;
+    let ctx_path = dir.path().join("ctx.json");
+    let cfg = build_test_config(&ads_srv.url, None, ctx_path.to_str().unwrap());
+    let ads_cfg = cfg.amazon_ads.as_ref().unwrap();
+    let url_guard = Arc::new(UrlGuard::new(UrlGuardPolicy::default()).unwrap());
+    let token_mgr = Arc::new(
+        LwaTokenManager::with_options(ads_cfg, &lwa.url, default_env(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    let client =
+        HttpAmazonAdsClient::from_config(&cfg, token_mgr, url_guard, Duration::from_secs(5))
+            .unwrap();
+
+    // 1. SPTargets.json AD_GROUP target (has adGroupId, NO campaignId) -> resolves via query_ad_group -> reads optimizations.bidSettings.
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "targets": [{
+            "targetId": "tgt-ag",
+            "targetLevel": "AD_GROUP",
+            "adGroupId": "ag-42",
+            "negative": false,
+            "bid": { "bid": 1.00 }
+        }]
+    })));
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "adGroups": [{
+            "adGroupId": "ag-42",
+            "campaignId": "camp-42"
+        }]
+    })));
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "campaigns": [{
+            "campaignId": "camp-42",
+            "optimizations": {
+                "bidSettings": {
+                    "bidStrategy": "SALES_UP_AND_DOWN",
+                    "bidAdjustments": {
+                        "placementBidAdjustments": [
+                            { "placement": "TOP_OF_SEARCH", "percentage": 900 },
+                            { "placement": "SITE_AMAZON_BUSINESS", "percentage": 50 }
+                        ],
+                        "audienceBidAdjustments": [
+                            { "audienceId": "aud-1", "percentage": 20 }
+                        ],
+                        "creativeBidAdjustments": [
+                            { "creativeType": "SPOTLIGHT", "percentage": 10 }
+                        ]
+                    }
+                }
+            }
+        }]
+    })));
+
+    let live_bid = client
+        .get_target_bid("acme", PROFILE_ID, ADVERTISER_ACCOUNT_ID, "tgt-ag")
+        .await
+        .expect("AD_GROUP target resolves campaign and bidSettings");
+    assert_eq!(live_bid.target_id, "tgt-ag");
+    assert_eq!(live_bid.campaign_id, "camp-42");
+    assert_eq!(live_bid.ad_group_id.as_deref(), Some("ag-42"));
+    assert_eq!(live_bid.current_bid_cents, 100);
+    assert_eq!(
+        live_bid.bid_settings,
+        Some(CampaignBidSettings {
+            bid_strategy: BidStrategy::SalesUpAndDown,
+            placement_bid_adjustments: vec![
+                PlacementBidAdjustment {
+                    placement: "TOP_OF_SEARCH".to_owned(),
+                    percentage: 900,
+                },
+                PlacementBidAdjustment {
+                    placement: "SITE_AMAZON_BUSINESS".to_owned(),
+                    percentage: 50,
+                },
+            ],
+            audience_bid_adjustments: vec![AudienceBidAdjustment {
+                audience_id: "aud-1".to_owned(),
+                percentage: 20,
+            }],
+            creative_bid_adjustments: vec![CreativeBidAdjustment {
+                creative_type: Some("SPOTLIGHT".to_owned()),
+                percentage: 10,
+            }],
+        })
+    );
+
+    let calls = ads_srv.tool_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].0, "campaign_management-query_target");
+    assert_eq!(calls[1].0, "campaign_management-query_ad_group");
+    assert_eq!(
+        calls[1].1.pointer("/body/adGroupIdFilter/include/0"),
+        Some(&json!("ag-42"))
+    );
+    assert_eq!(calls[2].0, "campaign_management-query_campaign");
+    assert_eq!(
+        calls[2].1.pointer("/body/campaignIdFilter/include/0"),
+        Some(&json!("camp-42"))
+    );
+
+    // 2. Negative target is refused fail-closed.
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "targets": [{
+            "targetId": "tgt-neg",
+            "targetLevel": "CAMPAIGN",
+            "campaignId": "camp-42",
+            "negative": true,
+            "bid": { "bid": 1.00 }
+        }]
+    })));
+    assert!(
+        client
+            .get_target_bid("acme", PROFILE_ID, ADVERTISER_ACCOUNT_ID, "tgt-neg")
+            .await
+            .is_err(),
+        "negative target must be refused"
+    );
+
+    // 3. Invalid/unsafe bidSettings variants all fail closed.
+    let bad_campaigns: Vec<Value> = vec![
+        // Missing optimizations / bidSettings
+        json!({ "campaigns": [{ "campaignId": "camp-42" }] }),
+        // RULE_BASED strategy
+        json!({ "campaigns": [{ "campaignId": "camp-42", "optimizations": { "bidSettings": { "bidStrategy": "RULE_BASED" } } }] }),
+        // Unknown strategy
+        json!({ "campaigns": [{ "campaignId": "camp-42", "optimizations": { "bidSettings": { "bidStrategy": "MYSTERY" } } }] }),
+        // Missing strategy
+        json!({ "campaigns": [{ "campaignId": "camp-42", "optimizations": { "bidSettings": {} } }] }),
+        // Percentage > 900
+        json!({ "campaigns": [{ "campaignId": "camp-42", "optimizations": { "bidSettings": { "bidStrategy": "MANUAL", "bidAdjustments": { "placementBidAdjustments": [{ "placement": "TOP_OF_SEARCH", "percentage": 901 }] } } } }] }),
+        // Negative percentage
+        json!({ "campaigns": [{ "campaignId": "camp-42", "optimizations": { "bidSettings": { "bidStrategy": "MANUAL", "bidAdjustments": { "placementBidAdjustments": [{ "placement": "TOP_OF_SEARCH", "percentage": -1 }] } } } }] }),
+        // Missing percentage
+        json!({ "campaigns": [{ "campaignId": "camp-42", "optimizations": { "bidSettings": { "bidStrategy": "MANUAL", "bidAdjustments": { "placementBidAdjustments": [{ "placement": "TOP_OF_SEARCH" }] } } } }] }),
+        // Unknown placement
+        json!({ "campaigns": [{ "campaignId": "camp-42", "optimizations": { "bidSettings": { "bidStrategy": "MANUAL", "bidAdjustments": { "placementBidAdjustments": [{ "placement": "NEW_MYSTERY_SLOT", "percentage": 50 }] } } } }] }),
+        // Non-empty shopperSegmentBidAdjustments
+        json!({ "campaigns": [{ "campaignId": "camp-42", "optimizations": { "bidSettings": { "bidStrategy": "MANUAL", "bidAdjustments": { "shopperSegmentBidAdjustments": [{ "shopperSegment": "NEW_TO_BRAND", "percentage": 50 }] } } } }] }),
+    ];
+    for (idx, bad_camp) in bad_campaigns.into_iter().enumerate() {
+        ads_srv.push_call_reply(mcp_text_reply(json!({
+            "targets": [{
+                "targetId": "tgt-bad-bs",
+                "campaignId": "camp-42",
+                "bid": { "bid": 1.00 }
+            }]
+        })));
+        ads_srv.push_call_reply(mcp_text_reply(bad_camp));
+        assert!(
+            client
+                .get_target_bid("acme", PROFILE_ID, ADVERTISER_ACCOUNT_ID, "tgt-bad-bs")
+                .await
+                .is_err(),
+            "bad bidSettings case #{idx} must fail closed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn amazon_schema_multistatus_207_write_parsing() {
+    let dir = TempDir::new().expect("tempdir");
+    let lwa = FakeLwaServer::start(3600).await;
+    let ads_srv = FakeMcpServer::start(default_ads_tools(), Some(ACCESS_TOKEN_1.to_owned())).await;
+    let ctx_path = dir.path().join("ctx.json");
+    let cfg = build_test_config(&ads_srv.url, None, ctx_path.to_str().unwrap());
+    let ads_cfg = cfg.amazon_ads.as_ref().unwrap();
+    let url_guard = Arc::new(UrlGuard::new(UrlGuardPolicy::default()).unwrap());
+    let token_mgr = Arc::new(
+        LwaTokenManager::with_options(ads_cfg, &lwa.url, default_env(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    let client =
+        HttpAmazonAdsClient::from_config(&cfg, token_mgr, url_guard, Duration::from_secs(5))
+            .unwrap();
+
+    // 1. HTTP 207 Multi-Status success matching SPCampaignMultiStatusResponse.
+    let body_207 = json!({
+        "jsonrpc": "2.0",
+        "id": "__RPC_ID__",
+        "result": {
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string(&json!({
+                    "success": [{
+                        "index": 0,
+                        "campaign": { "campaignId": "camp-1" }
+                    }],
+                    "error": []
+                })).unwrap()
+            }]
+        }
+    });
+    ads_srv.push_call_reply(ScriptedHttpReply::json(StatusCode::MULTI_STATUS, body_207));
+    let res = client
+        .invoke_mcp_write(
+            "acme",
+            PROFILE_ID,
+            "campaign_management-update_campaign_budget",
+            &budget_write_args("camp-1", 30.0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.outcome, UpstreamWriteOutcome::Succeeded);
+    assert_eq!(res.http_status, Some(207));
+
+    // 2. Wrong index (index != 0) classifies as Unknown rather than Succeeded.
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "success": [{ "index": 1, "campaign": { "campaignId": "camp-1" } }],
+        "error": []
+    })));
+    let res = client
+        .invoke_mcp_write(
+            "acme",
+            PROFILE_ID,
+            "campaign_management-update_campaign_budget",
+            &budget_write_args("camp-1", 30.0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.outcome, UpstreamWriteOutcome::Unknown);
+
+    // 3. Nested errors inside campaign entry is classified as Refused (never Succeeded).
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "success": [{
+            "index": 0,
+            "campaign": { "campaignId": "camp-1", "errors": [{ "code": "INVALID_BUDGET" }] }
+        }],
+        "error": []
+    })));
+    let res = client
+        .invoke_mcp_write(
+            "acme",
+            PROFILE_ID,
+            "campaign_management-update_campaign_budget",
+            &budget_write_args("camp-1", 30.0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.outcome, UpstreamWriteOutcome::Refused);
 }

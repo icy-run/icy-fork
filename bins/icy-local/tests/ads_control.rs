@@ -17,9 +17,9 @@ use icy_guard::{
     FIDO2_RP_ID, Fido2AssertionInput, Fido2AssertionVerifier, Fido2CredentialRecord, Fido2Error,
     Fido2Transport, IssuedNonceRecord, NoncePurpose, PolicyError, PolicyTier, PolicyTierVerifier,
     RuntimeFreezeState, StageStatus, VerifiedFido2Assertion, canonical_jcs_sha256,
-    compute_approval_challenge_sha256, compute_approval_signing_digest,
-    compute_policy_reload_signing_digest, compute_unfreeze_signing_digest,
-    policy_reload_signing_preimage, sha256_32, sha256_hex, unfreeze_signing_preimage,
+    compute_approval_signing_digest, compute_policy_reload_signing_digest,
+    compute_unfreeze_signing_digest, policy_reload_signing_preimage, sha256_32, sha256_hex,
+    unfreeze_signing_preimage,
 };
 use icy_local::ads::control::{
     AdsControlPlane, AdsPolicyManager, ControlAuthProof, ControlError, ControlPlaneStore,
@@ -1702,8 +1702,17 @@ async fn usb_approve_end_to_end_verifies_challenge_displays_details_and_signs_wi
     let canonical_args_sha256 = canonical_jcs_sha256(&raw_args).expect("args hash");
     let policy_bundle_sha256 = "ab".repeat(32);
     let stage_id = "stage-usb-001".to_owned();
-    let challenge_sha256 =
-        compute_approval_challenge_sha256(&stage_id, &canonical_args_sha256, &policy_bundle_sha256);
+    let seen = icy_guard::StageSeenValues {
+        current_amount_cents: 10_000,
+        highest_bid_cents: None,
+        rule_budget_cents: None,
+    };
+    let challenge_sha256 = icy_guard::compute_stage_challenge_sha256(
+        &stage_id,
+        &canonical_args_sha256,
+        &policy_bundle_sha256,
+        &seen,
+    );
 
     let stage = StageDetailView {
         stage_id: stage_id.clone(),
@@ -1722,6 +1731,12 @@ async fn usb_approve_end_to_end_verifies_challenge_displays_details_and_signs_wi
         entity_id: None,   // extracted from canonical_args_json
         current_amount_cents: Some(10_000),
         new_amount_cents: None, // extracted as 15050 from 150.5
+        highest_bid_cents: None,
+        rule_budget_cents: None,
+        projected_rule_budget_cents: None,
+        bid_settings: None,
+        is_decrease: Some(false),
+        totp_allowed: Some(false),
     };
 
     let hw_key = SoftwareHardwareKey::new(77, b"usb-cred-1", "alice", false);
@@ -1754,6 +1769,7 @@ async fn usb_approve_end_to_end_verifies_challenge_displays_details_and_signs_wi
         gateway_url: format!("http://{addr}"),
         key_dir: Some(tmp_keys.path().to_path_buf()),
         admin_token: Some("test-admin-token".to_owned()),
+        totp: false,
     };
 
     let mut display_buf = Vec::new();
@@ -1859,6 +1875,11 @@ async fn usb_approve_end_to_end_verifies_challenge_displays_details_and_signs_wi
     });
     let bid_args_json = serde_jcs::to_string(&bid_args).expect("jcs");
     let bid_args_hash = canonical_jcs_sha256(&bid_args).expect("hash");
+    let bid_seen = icy_guard::StageSeenValues {
+        current_amount_cents: 50,
+        highest_bid_cents: Some(75),
+        rule_budget_cents: None,
+    };
     let bid_stage = StageDetailView {
         stage_id: "stage-bid-1".to_owned(),
         status: StageStatus::Pending,
@@ -1870,16 +1891,23 @@ async fn usb_approve_end_to_end_verifies_challenge_displays_details_and_signs_wi
         canonical_args_json: bid_args_json,
         canonical_args_sha256: bid_args_hash.clone(),
         policy_bundle_sha256: "cd".repeat(32),
-        challenge_sha256: compute_approval_challenge_sha256(
+        challenge_sha256: icy_guard::compute_stage_challenge_sha256(
             "stage-bid-1",
             &bid_args_hash,
             &"cd".repeat(32),
+            &bid_seen,
         ),
         expires_at_utc: "2026-12-28T00:00:00Z".to_owned(),
         entity_type: None,
         entity_id: None,
         current_amount_cents: Some(50),
         new_amount_cents: None,
+        highest_bid_cents: Some(75),
+        rule_budget_cents: None,
+        projected_rule_budget_cents: None,
+        bid_settings: None,
+        is_decrease: Some(false),
+        totp_allowed: Some(false),
     };
     let mut bid_summary = Vec::new();
     icy_local::ads::usb::write_stage_summary(&mut bid_summary, &bid_stage).expect("summary");
