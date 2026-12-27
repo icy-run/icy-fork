@@ -25,6 +25,15 @@ pub const DEFAULT_ADS_CONTEXT_MAX_AGE_SECS: u64 = 3_600;
 /// Default TTL for staged Amazon Ads mutations (24 hours).
 pub const DEFAULT_ADS_STAGE_TTL_SECS: u64 = 86_400;
 
+/// Default interval between read-only outside-change checks (30 minutes).
+pub const DEFAULT_ADS_OUTSIDE_CHECK_SECS: u64 = 1_800;
+
+/// Minimum allowed interval between read-only outside-change checks (5 minutes).
+pub const MIN_ADS_OUTSIDE_CHECK_SECS: u64 = 300;
+
+/// Maximum allowed interval between read-only outside-change checks (24 hours).
+pub const MAX_ADS_OUTSIDE_CHECK_SECS: u64 = 86_400;
+
 /// Upper bound on `context_max_age_secs` (7 days).
 pub const MAX_ADS_CONTEXT_MAX_AGE_SECS: u64 = 7 * 86_400;
 
@@ -42,6 +51,10 @@ const fn default_stage_ttl_secs() -> u64 {
     DEFAULT_ADS_STAGE_TTL_SECS
 }
 
+const fn default_outside_check_secs() -> u64 {
+    DEFAULT_ADS_OUTSIDE_CHECK_SECS
+}
+
 /// Top-level `[amazon_ads]` configuration section. Off by default when omitted from `icy.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +68,9 @@ pub struct AmazonAdsConfig {
     /// Staged outbox item TTL in seconds (default `86400`).
     #[serde(default = "default_stage_ttl_secs")]
     pub stage_ttl_secs: u64,
+    /// Interval in seconds between read-only outside-change checks (default `1800`, range `300..=86400`).
+    #[serde(default = "default_outside_check_secs")]
+    pub outside_check_secs: u64,
     /// Configured Amazon Ads accounts keyed by `sealed_handle_id`.
     #[serde(default)]
     pub accounts: BTreeMap<String, AmazonAdsAccountConfig>,
@@ -187,6 +203,13 @@ impl AmazonAdsConfig {
         if self.stage_ttl_secs == 0 || self.stage_ttl_secs > MAX_ADS_STAGE_TTL_SECS {
             return Err(ConfigError::Validation(format!(
                 "amazon_ads.stage_ttl_secs must be within 1..={MAX_ADS_STAGE_TTL_SECS}"
+            )));
+        }
+        if !(MIN_ADS_OUTSIDE_CHECK_SECS..=MAX_ADS_OUTSIDE_CHECK_SECS)
+            .contains(&self.outside_check_secs)
+        {
+            return Err(ConfigError::Validation(format!(
+                "amazon_ads.outside_check_secs must be within {MIN_ADS_OUTSIDE_CHECK_SECS}..={MAX_ADS_OUTSIDE_CHECK_SECS}"
             )));
         }
 
@@ -547,6 +570,7 @@ pinned_profile_id = "123"
         let ads = cfg.amazon_ads.as_ref().expect("amazon_ads present");
         assert_eq!(ads.context_max_age_secs, 3600);
         assert_eq!(ads.stage_ttl_secs, 86400);
+        assert_eq!(ads.outside_check_secs, 1800);
         assert!(ads.is_guarded_upstream("amazon_ads_acme"));
         assert!(!ads.is_guarded_upstream("other"));
         let (handle, acct) = ads
@@ -744,5 +768,31 @@ context_file = "/var/lib/icy/ads-context.json"
             "{VALID_ADS_TOML}\n[amazon_ads.security_keys]\nallowed_aaguids = [\"2fc0579f-8113-47ea-b116-bb5a8db9202a\", \"2FC0579F-8113-47EA-B116-BB5A8DB9202A\"]\nattestation_ca_file = \"/etc/icy/ca.pem\"\n"
         );
         assert!(parse_config(&dup_aaguids).is_err());
+    }
+
+    #[test]
+    fn validates_outside_check_secs_bounds_and_default() {
+        for valid in [300, 1800, 86400] {
+            let toml = VALID_ADS_TOML.replace(
+                "stage_ttl_secs = 86400",
+                &format!("stage_ttl_secs = 86400\noutside_check_secs = {valid}"),
+            );
+            let cfg = parse_config(&toml)
+                .unwrap_or_else(|e| panic!("expected outside_check_secs={valid} to pass: {e}"));
+            assert_eq!(
+                cfg.amazon_ads.as_ref().expect("ads").outside_check_secs,
+                valid
+            );
+        }
+        for invalid in [0, 299, 86401] {
+            let toml = VALID_ADS_TOML.replace(
+                "stage_ttl_secs = 86400",
+                &format!("stage_ttl_secs = 86400\noutside_check_secs = {invalid}"),
+            );
+            assert!(
+                parse_config(&toml).is_err(),
+                "expected outside_check_secs={invalid} to fail"
+            );
+        }
     }
 }

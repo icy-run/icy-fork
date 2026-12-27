@@ -2195,9 +2195,17 @@ async fn upgrade_from_0014_preserves_existing_data_and_enables_ads_store() {
             .fetch_all(upgraded.pool())
             .await
             .unwrap();
-    assert_eq!(
-        versions_after,
-        (1..=15).map(|v| (v, true)).collect::<Vec<_>>()
+    assert!(
+        versions_after.iter().all(|(_, ok)| *ok),
+        "all applied migrations must succeed: {versions_after:?}"
+    );
+    assert!(
+        versions_after.starts_with(&(1..=15).map(|v| (v, true)).collect::<Vec<_>>()),
+        "expected migrations 1..=15 to apply cleanly: {versions_after:?}"
+    );
+    assert!(
+        versions_after.contains(&(17, true)),
+        "expected migration 17 (ads watch) to apply cleanly: {versions_after:?}"
     );
 
     // Pre-existing row survived untouched.
