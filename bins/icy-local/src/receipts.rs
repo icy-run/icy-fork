@@ -429,6 +429,7 @@ impl GitHubCopy {
             token: token.to_owned(),
             public_key,
             client: reqwest::Client::builder()
+                .no_proxy()
                 .timeout(REQUEST_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent("icy")

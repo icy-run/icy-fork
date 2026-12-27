@@ -1416,67 +1416,82 @@ impl AdsService {
             let profile_id_for_log = attempt.pinned_profile_id.clone();
             let started_at_for_tx = attempt.started_at_utc.clone();
 
-            let _: icy_store_sqlite::ads::FinalizedAttemptWithReceipt = self
-                .store
-                .finalize_attempt_with_receipt(
-                    &attempt_id_for_log,
-                    UpstreamWriteOutcome::Unknown,
-                    &started_at_for_tx,
-                    now,
-                    Some(STARTUP_RECOVERY_REASON),
-                    move |prev_receipt_sha256| -> LocalResult<SignedSpendReceipt> {
-                        let payload = SpendReceiptPayload {
-                            schema_version: SPEND_RECEIPT_SCHEMA_VERSION.to_owned(),
-                            receipt_id: Uuid::now_v7().to_string(),
-                            prev_receipt_sha256,
-                            timestamp_utc: now_rfc3339.clone(),
-                            actor: ActorRecord {
-                                principal_id: attempt.principal_id.clone(),
-                                agent_group: attempt.agent_group.clone(),
-                                pinned_profile_id: attempt.pinned_profile_id.clone(),
-                                sealed_handle_id: attempt.sealed_handle_id.clone(),
-                            },
-                            request: RequestRecord {
-                                mcp_server: attempt.mcp_server.clone(),
-                                tool_name: attempt.tool_name.clone(),
-                                header_profile_id: attempt.header_profile_id.clone(),
-                                canonical_args_sha256: attempt.canonical_args_sha256.clone(),
-                                args: args.clone(),
-                            },
-                            policy_evaluation: PolicyEvalRecord {
-                                cedar_version: CEDAR_VERSION.to_owned(),
-                                policy_bundle_sha256: attempt.policy_bundle_sha256.clone(),
-                                schema_sha256: attempt.schema_sha256.clone(),
-                                tier: attempt.tier.as_str().to_owned(),
-                                decision: attempt.decision.clone(),
-                                matched_policy_ids: matched_policy_ids.clone(),
-                            },
-                            preflight_context: preflight_context.clone(),
-                            approval: approval.clone(),
-                            upstream_response: UpstreamResponseRecord {
-                                executed_at_utc: attempt.started_at_utc.clone(),
-                                http_status: None,
-                                amazon_request_id: None,
-                                outcome: UpstreamWriteOutcome::Unknown
-                                    .as_receipt_outcome()
-                                    .to_owned(),
-                                response_sha256: empty_response_sha256.clone(),
-                            },
-                        };
-                        sign_receipt(payload, &signing_key, &key_id)
-                            .map_err(|e| LocalError::Gateway(format!("sign recovery receipt: {e}")))
-                    },
-                )
-                .await?;
-            self.notify_spend_receipt();
-
-            tracing::warn!(
-                attempt_id = %attempt_id_for_log,
-                stage_id = ?stage_id_for_log,
-                profile_id = %profile_id_for_log,
-                "recovered in-flight Amazon Ads attempt to UNKNOWN on startup (counted in ledger, never resent)"
-            );
-            report.recovered_in_flight_attempts += 1;
+            let finalize_res: LocalResult<icy_store_sqlite::ads::FinalizedAttemptWithReceipt> =
+                self.store
+                    .finalize_attempt_with_receipt(
+                        &attempt_id_for_log,
+                        UpstreamWriteOutcome::Unknown,
+                        &started_at_for_tx,
+                        now,
+                        Some(STARTUP_RECOVERY_REASON),
+                        move |prev_receipt_sha256| -> LocalResult<SignedSpendReceipt> {
+                            let payload = SpendReceiptPayload {
+                                schema_version: SPEND_RECEIPT_SCHEMA_VERSION.to_owned(),
+                                receipt_id: Uuid::now_v7().to_string(),
+                                prev_receipt_sha256,
+                                timestamp_utc: now_rfc3339.clone(),
+                                actor: ActorRecord {
+                                    principal_id: attempt.principal_id.clone(),
+                                    agent_group: attempt.agent_group.clone(),
+                                    pinned_profile_id: attempt.pinned_profile_id.clone(),
+                                    sealed_handle_id: attempt.sealed_handle_id.clone(),
+                                },
+                                request: RequestRecord {
+                                    mcp_server: attempt.mcp_server.clone(),
+                                    tool_name: attempt.tool_name.clone(),
+                                    header_profile_id: attempt.header_profile_id.clone(),
+                                    canonical_args_sha256: attempt.canonical_args_sha256.clone(),
+                                    args: args.clone(),
+                                },
+                                policy_evaluation: PolicyEvalRecord {
+                                    cedar_version: CEDAR_VERSION.to_owned(),
+                                    policy_bundle_sha256: attempt.policy_bundle_sha256.clone(),
+                                    schema_sha256: attempt.schema_sha256.clone(),
+                                    tier: attempt.tier.as_str().to_owned(),
+                                    decision: attempt.decision.clone(),
+                                    matched_policy_ids: matched_policy_ids.clone(),
+                                },
+                                preflight_context: preflight_context.clone(),
+                                approval: approval.clone(),
+                                upstream_response: UpstreamResponseRecord {
+                                    executed_at_utc: attempt.started_at_utc.clone(),
+                                    http_status: None,
+                                    amazon_request_id: None,
+                                    outcome: UpstreamWriteOutcome::Unknown
+                                        .as_receipt_outcome()
+                                        .to_owned(),
+                                    response_sha256: empty_response_sha256.clone(),
+                                },
+                            };
+                            sign_receipt(payload, &signing_key, &key_id).map_err(|e| {
+                                LocalError::Gateway(format!("sign recovery receipt: {e}"))
+                            })
+                        },
+                    )
+                    .await;
+            match finalize_res {
+                Ok(_) => {
+                    self.notify_spend_receipt();
+                    tracing::warn!(
+                        attempt_id = %attempt_id_for_log,
+                        stage_id = ?stage_id_for_log,
+                        profile_id = %profile_id_for_log,
+                        "recovered in-flight Amazon Ads attempt to UNKNOWN on startup (counted in ledger, never resent)"
+                    );
+                    report.recovered_in_flight_attempts += 1;
+                }
+                Err(LocalError::Store(icy_store_sqlite::StoreError::InvalidInput(ref msg)))
+                    if msg.contains("is already finalized") =>
+                {
+                    tracing::info!(
+                        attempt_id = %attempt_id_for_log,
+                        stage_id = ?stage_id_for_log,
+                        profile_id = %profile_id_for_log,
+                        "skipping startup recovery for attempt already finalized concurrently"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         for stage in items.orphaned_approved_stages {

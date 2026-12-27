@@ -3462,3 +3462,124 @@ async fn review_check_copy_omitted_profile_fork_and_audit_verify_spend_integrity
     .expect_err("tampered spend_receipts.payload_jcs must fail audit verify");
     assert!(matches!(tamper_jcs_err, LocalError::Exit { code: 1, .. }));
 }
+
+#[tokio::test]
+async fn review_concurrent_startup_recovery_tolerates_already_finalized_attempt() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ctx_path = tmp.path().join("ctx.json");
+    std::fs::write(&ctx_path, "{}").unwrap();
+    let cfg = sample_ads_config("amazon_ads_acme", &ctx_path);
+
+    let store = SqliteStore::open_in_memory().await.expect("store");
+    let device = DeviceKeyPair::generate("dev-f15-recovery");
+    let latch = Arc::new(FreezeLatch::new());
+
+    struct DummyAdsClient;
+    #[async_trait]
+    impl AmazonAdsClient for DummyAdsClient {
+        async fn get_campaign_budget(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<LiveCampaignBudget, GuardError> {
+            Err(GuardError::Upstream("unused".to_owned()))
+        }
+        async fn get_target_bid(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<LiveTargetBid, GuardError> {
+            Err(GuardError::Upstream("unused".to_owned()))
+        }
+        async fn invoke_mcp_write(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<UpstreamWriteResult, GuardError> {
+            Err(GuardError::Upstream("unused".to_owned()))
+        }
+    }
+
+    let (svc, _) = icy_local::ads::AdsService::start(
+        cfg,
+        store.clone(),
+        Arc::new(icy_local::upstream::UpstreamManager::empty()),
+        latch,
+        &device,
+        icy_store_sqlite::AuditHmacKey::from_bytes([0x55; 32]),
+        sha256_hex(b"policy"),
+        BTreeMap::new(),
+        AdsGatewayOptions {
+            home_dir: Some(tmp.path().join("home")),
+            ads_client: Some(Arc::new(DummyAdsClient)),
+            watch_client: Some(Arc::new(MockWatchClient::new(
+                AccountWatchPicture::default(),
+            ))),
+            ..AdsGatewayOptions::default()
+        },
+    )
+    .await
+    .expect("start service");
+
+    // Seed several crashed IN_FLIGHT attempts.
+    let now = Utc::now();
+    let started_str = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    for i in 0..8 {
+        let args = budget_update_args(&format!("camp-{i}"), "110.00");
+        let args_json = serde_json::to_string(&args).unwrap();
+        let args_sha = canonical_jcs_sha256(&args).unwrap();
+        let attempt = MutationAttemptRow {
+            attempt_id: Uuid::now_v7().to_string(),
+            stage_id: None,
+            tier: PolicyTier::Auto,
+            decision: "AUTO_ALLOWED".to_owned(),
+            principal_id: "ppc-bot".to_owned(),
+            agent_group: "ppc_optimizer".to_owned(),
+            pinned_profile_id: PROFILE_ID.to_owned(),
+            sealed_handle_id: "acme".to_owned(),
+            mcp_server: "amazon_ads_acme".to_owned(),
+            tool_name: "campaign_management-update_campaign_budget".to_owned(),
+            header_profile_id: PROFILE_ID.to_owned(),
+            entity_type: AdsEntityType::Campaign,
+            entity_id: format!("camp-{i}"),
+            delta_bps: 1000,
+            delta_cents: 1000,
+            canonical_args_json: args_json,
+            canonical_args_sha256: args_sha,
+            policy_bundle_sha256: sha256_hex(b"b"),
+            schema_sha256: sha256_hex(b"s"),
+            matched_policy_ids_json: "[\"permit-safe-budget-update\"]".to_owned(),
+            preflight_context_json: "{}".to_owned(),
+            approval_json: None,
+            status: AttemptStatus::InFlight,
+            started_at_utc: started_str.clone(),
+            finished_at_utc: None,
+            receipt_id: None,
+        };
+        store.record_auto_mutation_attempt(&attempt).await.unwrap();
+    }
+
+    // Two concurrent startup recovery calls MUST both succeed without aborting startup!
+    let (r1, r2) = tokio::join!(
+        svc.recover_in_flight_on_startup(now),
+        svc.recover_in_flight_on_startup(now),
+    );
+    let rep1 = r1.expect("concurrent recovery 1 must not abort startup");
+    let rep2 = r2.expect("concurrent recovery 2 must not abort startup");
+    assert_eq!(
+        rep1.recovered_in_flight_attempts + rep2.recovered_in_flight_attempts,
+        8,
+        "every IN_FLIGHT attempt must be recovered exactly once across concurrent startups"
+    );
+    let receipts = store
+        .export_spend_receipts(&icy_store_sqlite::ads::SpendReceiptExportFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(receipts.len(), 8);
+}
