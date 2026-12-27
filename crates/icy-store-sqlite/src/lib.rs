@@ -13,6 +13,7 @@
 //! - `canary_tokens` (planted decoy token SHA-256 digests and trip timestamps; zero plaintext)
 
 pub mod ads;
+pub mod ads_changes;
 mod audit;
 mod canary;
 mod codec;
