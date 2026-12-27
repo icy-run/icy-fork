@@ -47,6 +47,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+use crate::ads::changes::{
+    AdsAlertDelivery, AdsAlertSink as GovernanceAdsAlertSink, NO_ALERT_CHANNEL_WARNING,
+};
 use crate::ads::watch_client::{
     AccountWatchPicture, AdsWatchClient, CampaignBudgetSnapshot, CampaignSnapshot, WatchReadError,
 };
@@ -339,6 +342,65 @@ impl AdsAlertSink for IcyAlertChannels {
 
     fn has_channels(&self) -> bool {
         self.slack.is_some() || self.telegram.is_some() || self.discord.is_some()
+    }
+}
+
+#[async_trait]
+impl GovernanceAdsAlertSink for IcyAlertChannels {
+    fn configured_channels(&self) -> Vec<String> {
+        let mut channels = Vec::new();
+        if self.slack.is_some() {
+            channels.push("slack".to_owned());
+        }
+        if self.telegram.is_some() {
+            channels.push("telegram".to_owned());
+        }
+        if self.discord.is_some() {
+            channels.push("discord".to_owned());
+        }
+        channels
+    }
+
+    async fn send_alert(&self, title: &str, body: &str) -> AdsAlertDelivery {
+        let configured_channels = self.configured_channels();
+        if configured_channels.is_empty() {
+            tracing::warn!(
+                %title,
+                %body,
+                "{NO_ALERT_CHANNEL_WARNING}"
+            );
+            return AdsAlertDelivery {
+                configured_channels,
+                delivered_channels: Vec::new(),
+                failed_channels: Vec::new(),
+                warning: Some(NO_ALERT_CHANNEL_WARNING.to_owned()),
+            };
+        }
+
+        let message = format!("{title}\n{body}");
+        let report = <Self as AdsAlertSink>::send_alert(self, &message).await;
+        let failed_channels: Vec<String> = report
+            .failed
+            .iter()
+            .map(|(ch, err)| format!("{ch}: {err}"))
+            .collect();
+        let warning = if report.delivered.is_empty() {
+            let msg = format!(
+                "no alert could be delivered for 24-hour governance wait (failed channels: {})",
+                failed_channels.join("; ")
+            );
+            tracing::warn!(%title, %msg);
+            Some(msg)
+        } else {
+            None
+        };
+
+        AdsAlertDelivery {
+            configured_channels,
+            delivered_channels: report.delivered,
+            failed_channels,
+            warning,
+        }
     }
 }
 

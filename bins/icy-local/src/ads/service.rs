@@ -1217,9 +1217,9 @@ impl AdsService {
     /// Spawns the periodic background outside-change watch task (never holds profile locks).
     #[must_use]
     pub fn spawn_outside_watcher(&self) -> AdsWatchTaskHandle {
-        let interval = self
-            .outside_check_interval_override
-            .unwrap_or_else(|| std::time::Duration::from_secs(self.config.outside_check_secs));
+        let interval = self.outside_check_interval_override.unwrap_or_else(|| {
+            std::time::Duration::from_secs(self.effective_config().outside_check_secs)
+        });
         let initial_delay = self.outside_check_initial_delay.unwrap_or(interval);
         self.outside_watcher.spawn(initial_delay, interval)
     }
@@ -1235,10 +1235,13 @@ impl AdsService {
         account_filter: Option<&str>,
         limit: Option<u32>,
     ) -> Result<OutsideChangesReport, AdsApiError> {
-        self.outside_watcher
+        let mut report = self
+            .outside_watcher
             .report(account_filter, limit)
             .await
-            .map_err(AdsApiError::from_local)
+            .map_err(AdsApiError::from_local)?;
+        report.outside_check_secs = self.effective_config().outside_check_secs;
+        Ok(report)
     }
 
     fn notify_spend_receipt(&self) {

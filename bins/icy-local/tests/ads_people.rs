@@ -36,10 +36,10 @@ use icy_guard::fido2::{
     AUTH_DATA_FLAG_AT, AUTH_DATA_FLAG_UP, AUTH_DATA_FLAG_UV, HardwareFido2Verifier,
 };
 use icy_guard::{
-    AmazonAdsClient, CampaignRetailState, FIDO2_RP_ID, Fido2CredentialRecord, GuardError,
-    LiveCampaignBudget, LiveTargetBid, NoncePurpose, PolicyError, PolicyTier, PolicyTierVerifier,
-    RetailContextSource, TargetRetailState, UpstreamWriteOutcome, UpstreamWriteResult,
-    compute_unfreeze_signing_digest, sha256_32, sha256_hex,
+    AmazonAdsClient, CampaignBidSettings, CampaignRetailState, FIDO2_RP_ID, Fido2CredentialRecord,
+    GuardError, LiveCampaignBudget, LiveTargetBid, NoncePurpose, PolicyError, PolicyTier,
+    PolicyTierVerifier, RetailContextSource, TargetRetailState, UpstreamWriteOutcome,
+    UpstreamWriteResult, compute_unfreeze_signing_digest, sha256_32, sha256_hex,
 };
 use icy_local::ads::changes::{
     AdsAlertDelivery, AdsAlertSink, AttestKeyCandidateFinishBody, CancelChangeBody,
@@ -584,6 +584,7 @@ impl AmazonAdsClient for MockAdsClient {
             profile_id: header_profile_id.to_owned(),
             portfolio_id: self.campaign_portfolio_id.lock().unwrap().clone(),
             current_budget_cents: *self.campaign_budget_cents.lock().unwrap(),
+            current_rule_budget_cents: None,
         })
     }
 
@@ -597,8 +598,10 @@ impl AmazonAdsClient for MockAdsClient {
         Ok(LiveTargetBid {
             target_id: target_id.to_owned(),
             campaign_id: "camp-1".to_owned(),
+            ad_group_id: None,
             profile_id: header_profile_id.to_owned(),
             current_bid_cents: *self.target_bid_cents.lock().unwrap(),
+            bid_settings: Some(CampaignBidSettings::manual_no_adjustments()),
         })
     }
 
@@ -689,6 +692,8 @@ fn base_ads_config(ca_path: &Path) -> AmazonAdsConfig {
             min_daily_budget_cents: 100,
             max_daily_budget_cents: 50_000,
             max_cpc_cents: 300,
+            max_account_budget_increase_24h_cents: Some(200_000),
+            max_account_bid_increases_24h: 20,
         },
     );
     let mut agents = BTreeMap::new();
@@ -704,6 +709,7 @@ fn base_ads_config(ca_path: &Path) -> AmazonAdsConfig {
         context_file: ca_path.with_file_name("ads-context.json"),
         context_max_age_secs: 3600,
         stage_ttl_secs: 86_400,
+        outside_check_secs: 1800,
         accounts,
         agents,
         security_keys: Some(AmazonAdsSecurityKeysConfig {

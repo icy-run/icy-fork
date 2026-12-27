@@ -436,7 +436,9 @@ pub fn verify_receipts_with_copy_heads(
 
     match report.exit {
         PacketVerifyExit::Verified => Ok(text),
-        PacketVerifyExit::HardwareUnchecked | PacketVerifyExit::Failed => Err(LocalError::Exit {
+        PacketVerifyExit::HardwareUnchecked
+        | PacketVerifyExit::Unknown
+        | PacketVerifyExit::Failed => Err(LocalError::Exit {
             code: report.exit.exit_code(),
             stderr: text,
         }),
@@ -1604,6 +1606,8 @@ mod tests {
                 approver_keys: None,
                 profile_id: None,
                 expect_head: None,
+                check_copy: false,
+                config: PathBuf::from("icy.toml"),
             },
             &verifier,
         )
@@ -1652,6 +1656,8 @@ mod tests {
                 approver_keys: None,
                 profile_id: None,
                 expect_head: None,
+                check_copy: false,
+                config: PathBuf::from("icy.toml"),
             },
             &verifier,
         )

@@ -93,7 +93,7 @@ const SEAL_TAG_CHANGE: &[u8] = b"icy.v1.ads_governance_change_seal\0";
 const SEAL_TAG_CANDIDATE: &[u8] = b"icy.v1.ads_key_candidate_seal\0";
 const SEAL_TAG_CONFIG_BASELINE: &[u8] = b"icy.v1.ads_config_baseline_seal\0";
 
-const NO_ALERT_CHANNEL_WARNING: &str = "No alert channel (Slack, Telegram, or Discord) is set up; no alert could be sent. The 24-hour wait is still active and shown on the Ads page and in the log.";
+pub(crate) const NO_ALERT_CHANNEL_WARNING: &str = "No alert channel (Slack, Telegram, or Discord) is set up; no alert could be sent. The 24-hour wait is still active and shown on the Ads page and in the log.";
 
 // ---------------------------------------------------------------------------
 // Item H: Strict TCP Host header validation for `/ads` and `/v1/ads/*`
@@ -2200,12 +2200,10 @@ impl AdsChangeManager {
                     })?;
                 let proof_record = PolicyProofRecord {
                     verifier: "cedar-policy-symcc+cvc5".to_owned(),
-                    invariants_checked: vec![
-                        "never_allows_postdelete_campaign".to_owned(),
-                        "implies_not_global_freeze".to_owned(),
-                        "implies_pinned_profile_match".to_owned(),
-                        "implies_no_low_stock_or_no_buybox_budget_increase".to_owned(),
-                    ],
+                    invariants_checked: crate::ads::control::REQUIRED_INVARIANTS_LIST
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect(),
                     proven_at_utc: format_utc(now),
                     approved_by: init_proof.approver_id,
                     credential_id_b64url: init_proof.fido2.credential_id_b64url,

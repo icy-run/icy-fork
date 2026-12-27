@@ -1087,9 +1087,9 @@ permit (
         matches!(
             &err,
             ControlError::PolicyRejected(PolicyError::ProofFailed(msg))
-                if msg.contains("floor") || msg.contains("counterexample")
+                if msg.contains("frozen-never-allowed")
         ),
-        "expected cvc5 floor counterexample ProofFailed, got {err:?}"
+        "expected cvc5 frozen-never-allowed ProofFailed, got {err:?}"
     );
 
     // 3a2. Policy WITHOUT the pinned-profile forbid MUST be refused by cvc5!
@@ -1109,9 +1109,9 @@ unless {
         matches!(
             &err_profile,
             ControlError::PolicyRejected(PolicyError::ProofFailed(msg))
-                if msg.contains("floor") || msg.contains("counterexample")
+                if msg.contains("wrong-profile-never-allowed")
         ),
-        "expected cvc5 floor counterexample for missing profile forbid, got {err_profile:?}"
+        "expected cvc5 wrong-profile-never-allowed ProofFailed, got {err_profile:?}"
     );
 
     // 3b. Policy WITHOUT the low-stock forbid MUST be refused by cvc5 (both auto and stage)!
@@ -1131,9 +1131,9 @@ when {
         matches!(
             &err_stock,
             ControlError::PolicyRejected(PolicyError::ProofFailed(msg))
-                if msg.contains("floor") || msg.contains("counterexample")
+                if msg.contains("low-stock-increase-never-allowed")
         ),
-        "expected cvc5 floor counterexample for missing low-stock forbid, got {err_stock:?}"
+        "expected cvc5 low-stock-increase-never-allowed ProofFailed, got {err_stock:?}"
     );
 
     let stage_without_low_stock = icy_local::ads::control::EMBEDDED_STAGE_POLICY_SRC.replace(
@@ -1158,9 +1158,65 @@ when {
         matches!(
             &err_stage_stock,
             ControlError::PolicyRejected(PolicyError::ProofFailed(msg))
-                if msg.contains("floor") || msg.contains("counterexample")
+                if msg.contains("low-stock-increase-never-allowed")
         ),
-        "expected cvc5 floor counterexample for stage missing low-stock forbid, got {err_stage_stock:?}"
+        "expected cvc5 low-stock-increase-never-allowed ProofFailed for stage, got {err_stage_stock:?}"
+    );
+
+    // 3b2. Policy allowing budget increases above effective max or bid increases above highest_possible_bid
+    // (Item A invariants) MUST be refused by unified SymccPolicyTierVerifier!
+    let without_max_budget = EMBEDDED_AUTO_POLICY_SRC
+        .replace(
+            r#"@id("forbid-budget-increase-over-max")
+forbid (principal, action == Action::"postupdate_campaign_budget", resource)
+when {
+    context.new_budget_cents > context.current_budget_cents &&
+    (context.effective_new_budget_cents > resource.max_daily_budget_cents ||
+     context.new_budget_cents > resource.max_daily_budget_cents)
+};"#,
+            "",
+        )
+        .replace(
+            "context.effective_new_budget_cents <= resource.max_daily_budget_cents",
+            "true",
+        );
+    let err_budget_cap = submit_reload(&control, &key, PolicyTier::Auto, without_max_budget, now)
+        .await
+        .expect_err("policy violating budget-increase-within-max must be refused");
+    assert!(
+        matches!(
+            &err_budget_cap,
+            ControlError::PolicyRejected(PolicyError::ProofFailed(msg))
+                if msg.contains("budget-increase-within-max")
+        ),
+        "expected cvc5 budget-increase-within-max ProofFailed, got {err_budget_cap:?}"
+    );
+
+    let without_highest_bid = EMBEDDED_AUTO_POLICY_SRC
+        .replace(
+            r#"@id("forbid-bid-increase-over-max-cpc")
+forbid (principal, action == Action::"postupdate_target_bid", resource)
+when {
+    context.new_bid_cents > context.current_bid_cents &&
+    (context.highest_possible_bid_cents > resource.max_cpc_cents ||
+     context.new_bid_cents > resource.max_cpc_cents)
+};"#,
+            "",
+        )
+        .replace(
+            "context.highest_possible_bid_cents <= resource.max_cpc_cents",
+            "true",
+        );
+    let err_bid_cap = submit_reload(&control, &key, PolicyTier::Auto, without_highest_bid, now)
+        .await
+        .expect_err("policy violating bid-increase-highest-within-max-cpc must be refused");
+    assert!(
+        matches!(
+            &err_bid_cap,
+            ControlError::PolicyRejected(PolicyError::ProofFailed(msg))
+                if msg.contains("bid-increase-highest-within-max-cpc")
+        ),
+        "expected cvc5 bid-increase-highest-within-max-cpc ProofFailed, got {err_bid_cap:?}"
     );
 
     // 3c. Policy that permits campaign deletes MUST be refused by cvc5!
@@ -1182,9 +1238,9 @@ forbid (principal, action == Action::"postdelete_campaign", resource);"#,
         matches!(
             &err_del,
             ControlError::PolicyRejected(PolicyError::ProofFailed(msg))
-                if msg.contains("floor") || msg.contains("counterexample")
+                if msg.contains("deletes-never-allowed")
         ),
-        "expected cvc5 floor counterexample for campaign delete, got {err_del:?}"
+        "expected cvc5 deletes-never-allowed ProofFailed for campaign delete, got {err_del:?}"
     );
 
     // 3c2. Swapping policy_src after hardware signing fails FIDO2 signature verification!

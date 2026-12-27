@@ -976,6 +976,8 @@ mod tests {
                 min_daily_budget_cents: 100,
                 max_daily_budget_cents: 50_000,
                 max_cpc_cents: 300,
+                max_account_budget_increase_24h_cents: Some(20_000),
+                max_account_bid_increases_24h: 20,
             },
         );
         let mut agents = BTreeMap::new();
@@ -991,6 +993,7 @@ mod tests {
             context_file: PathBuf::from("/var/lib/icy/ads-context.json"),
             context_max_age_secs: 3600,
             stage_ttl_secs: 86_400,
+            outside_check_secs: 1800,
             accounts,
             agents,
             security_keys: Some(AmazonAdsSecurityKeysConfig {

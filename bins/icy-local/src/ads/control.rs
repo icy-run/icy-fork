@@ -40,6 +40,7 @@ use cedar_policy::{PolicySet, Schema, ValidationMode, Validator};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use icy_config::verify_bounded_by_floor;
+use icy_guard::policy::Cvc5PolicyTierVerifier;
 use icy_guard::{
     CEDAR_VERSION, DEFAULT_NONCE_TTL_SECS, DOMAIN_ADS_CREDENTIAL_SEAL, FIDO2_RP_ID,
     Fido2AssertionInput, Fido2AssertionVerifier, Fido2CredentialRecord, Fido2Error, Fido2Transport,
@@ -82,43 +83,13 @@ const PERSISTED_POLICY_VERSION: u32 = 1;
 const DOMAIN_POLICY_DISK_SEAL: &[u8] = b"icy.v1.ads_policy_disk_seal\0";
 const PROOF_VERIFIER_LABEL: &str = "cedar-policy-symcc+cvc5";
 
-/// Combined Cedar safety floor encoding all four mandatory Amazon Ads invariants:
-/// 1. Campaign deletes (`postdelete_campaign`) are never allowed (no permit in floor).
-/// 2. Writes under `global_freeze == true` are never allowed.
-/// 3. Writes with mismatched `header_profile_id` or `resource.profile_id` are never allowed.
-/// 4. Budget increases under low stock (`min_asin_days_of_supply < 14`) or lost Buy Box
-///    (`has_buy_box == false`) are never allowed.
-const AMAZON_ADS_SAFETY_FLOOR_CEDAR: &str = r#"
-@id("floor-budget-safety")
-permit (
-    principal,
-    action == Action::"postupdate_campaign_budget",
-    resource
-) when {
-    context.global_freeze == false &&
-    context.header_profile_id == principal.pinned_profile_id &&
-    resource.profile_id == principal.pinned_profile_id &&
-    !(context.new_budget_cents > context.current_budget_cents &&
-      (context.min_asin_days_of_supply < 14 || context.has_buy_box == false))
-};
-
-@id("floor-bid-safety")
-permit (
-    principal,
-    action == Action::"postupdate_target_bid",
-    resource
-) when {
-    context.global_freeze == false &&
-    context.header_profile_id == principal.pinned_profile_id &&
-    resource.profile_id == principal.pinned_profile_id
-};
-"#;
-
-const REQUIRED_INVARIANTS_LIST: &[&str] = &[
+pub(crate) const REQUIRED_INVARIANTS_LIST: &[&str] = &[
     "never_allows_postdelete_campaign",
     "implies_not_global_freeze",
     "implies_pinned_profile_match",
     "implies_no_low_stock_or_no_buybox_budget_increase",
+    "implies_budget_increase_within_max",
+    "implies_bid_increase_highest_within_max_cpc",
 ];
 
 /// Errors produced by hardware-only control actions and policy bundle management.
@@ -441,17 +412,13 @@ impl PolicyDiskSealer {
     }
 }
 
-/// Real `cedar-policy-symcc` + `cvc5` implementation of [`PolicyTierVerifier`] enforcing strict
-/// schema validation, unique `@id` annotations, and all four mandatory Amazon Ads safety proofs.
-#[derive(Clone, Debug)]
+/// Real `cedar-policy-symcc` + `cvc5` implementation of [`PolicyTierVerifier`] delegating to
+/// [`Cvc5PolicyTierVerifier`] so every reload proves strict schema validation, unique `@id`
+/// annotations, and all six mandatory Amazon Ads safety invariants (including Item A's
+/// max-budget and highest-possible-bid increase caps).
+#[derive(Clone, Debug, Default)]
 pub struct SymccPolicyTierVerifier {
-    schema_src: String,
-}
-
-impl Default for SymccPolicyTierVerifier {
-    fn default() -> Self {
-        Self::new()
-    }
+    inner: Cvc5PolicyTierVerifier,
 }
 
 impl SymccPolicyTierVerifier {
@@ -459,7 +426,7 @@ impl SymccPolicyTierVerifier {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            schema_src: EMBEDDED_AMAZON_ADS_SCHEMA_SRC.to_owned(),
+            inner: Cvc5PolicyTierVerifier::new(),
         }
     }
 }
@@ -468,34 +435,10 @@ impl SymccPolicyTierVerifier {
 impl PolicyTierVerifier for SymccPolicyTierVerifier {
     async fn verify_candidate_policy(
         &self,
-        _tier: PolicyTier,
+        tier: PolicyTier,
         candidate_src: &str,
     ) -> Result<String, PolicyError> {
-        let schema = Schema::from_str(&self.schema_src)
-            .map_err(|e| PolicyError::SchemaParse(e.to_string()))?;
-        let candidate = PolicySet::from_str(candidate_src)
-            .map_err(|e| PolicyError::PolicyParse(e.to_string()))?;
-
-        validate_unique_policy_ids(&candidate)?;
-
-        let validator = Validator::new(schema.clone());
-        let validation = validator.validate(&candidate, ValidationMode::Strict);
-        if !validation.validation_passed() {
-            let errs: Vec<String> = validation
-                .validation_errors()
-                .map(ToString::to_string)
-                .collect();
-            return Err(PolicyError::Validation(errs.join("; ")));
-        }
-
-        let floor = PolicySet::from_str(AMAZON_ADS_SAFETY_FLOOR_CEDAR)
-            .map_err(|e| PolicyError::PolicyParse(format!("embedded safety floor invalid: {e}")))?;
-
-        verify_bounded_by_floor(&schema, &candidate, &floor)
-            .await
-            .map_err(|e| PolicyError::ProofFailed(e.to_string()))?;
-
-        Ok(sha256_hex(candidate_src.as_bytes()))
+        self.inner.verify_candidate_policy(tier, candidate_src).await
     }
 }
 

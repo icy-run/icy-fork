@@ -29,9 +29,9 @@ use icy_guard::fido2::HardwareFido2Verifier;
 use icy_guard::packet::format_receipts_ndjson;
 use icy_guard::spend_receipt::sign_receipt_with_jcs;
 use icy_guard::{
-    ActorRecord, AdsEntityType, AmazonAdsClient, AttemptStatus, CEDAR_VERSION, CampaignRetailState,
-    GuardError, LiveCampaignBudget, LiveTargetBid, MutationAttemptRow, PolicyEvalRecord,
-    PolicyTier, RequestRecord, RetailContextSource, SPEND_RECEIPT_SCHEMA_VERSION,
+    ActorRecord, AdsEntityType, AmazonAdsClient, AttemptStatus, CEDAR_VERSION, CampaignBidSettings,
+    CampaignRetailState, GuardError, LiveCampaignBudget, LiveTargetBid, MutationAttemptRow,
+    PolicyEvalRecord, PolicyTier, RequestRecord, RetailContextSource, SPEND_RECEIPT_SCHEMA_VERSION,
     SpendReceiptPayload, TargetRetailState, UpstreamResponseRecord, UpstreamWriteOutcome,
     UpstreamWriteResult, canonical_jcs_sha256, sha256_hex,
 };
@@ -99,6 +99,8 @@ fn sample_ads_config(upstream: &str, context_file: &Path) -> AmazonAdsConfig {
             min_daily_budget_cents: 100,
             max_daily_budget_cents: 50_000,
             max_cpc_cents: 300,
+            max_account_budget_increase_24h_cents: Some(200_000),
+            max_account_bid_increases_24h: 20,
         },
     );
     AmazonAdsConfig {
@@ -1222,6 +1224,7 @@ async fn watch_rejects_forged_spend_receipt_and_stale_inflight_hiding_outside_ch
         entity_type: AdsEntityType::Campaign,
         entity_id: "camp-2".to_owned(),
         delta_bps: 30_000,
+        delta_cents: 30_000,
         canonical_args_json: serde_json::to_string(&stale_args).unwrap(),
         canonical_args_sha256: canonical_jcs_sha256(&stale_args).unwrap(),
         policy_bundle_sha256: sha256_hex(b"b"),
@@ -1297,6 +1300,7 @@ async fn watch_does_not_hold_profile_lock_and_concurrent_icy_change_is_not_false
                 profile_id: header_profile_id.to_owned(),
                 portfolio_id: Some("port-1".to_owned()),
                 current_budget_cents: *self.live_budget.lock().unwrap(),
+                current_rule_budget_cents: None,
             })
         }
         async fn get_target_bid(
@@ -1309,8 +1313,10 @@ async fn watch_does_not_hold_profile_lock_and_concurrent_icy_change_is_not_false
             Ok(LiveTargetBid {
                 target_id: target_id.to_owned(),
                 campaign_id: "camp-1".to_owned(),
+                ad_group_id: None,
                 profile_id: header_profile_id.to_owned(),
                 current_bid_cents: 100,
+                bid_settings: Some(CampaignBidSettings::manual_no_adjustments()),
             })
         }
         async fn invoke_mcp_write(
@@ -1402,6 +1408,7 @@ allowed_portfolio_ids = ["port-1"]
 min_daily_budget_cents = 100
 max_daily_budget_cents = 50000
 max_cpc_cents = 300
+max_account_budget_increase_24h_cents = 200000
 
 [amazon_ads.agents.ppc-bot]
 group = "ppc_optimizer"
@@ -1562,6 +1569,7 @@ pinned_profile_id = "{PROFILE_ID}"
         entity_type: AdsEntityType::Campaign,
         entity_id: "camp-1".to_owned(),
         delta_bps: 909,
+        delta_cents: 1_000,
         canonical_args_json: args_120_json,
         canonical_args_sha256: args_120_sha,
         policy_bundle_sha256: sha256_hex(b"b"),
@@ -2076,9 +2084,20 @@ max_cpc_cents = 300
     );
     assert!(page_html.contains("No outside copy of spend receipts is set up"));
 
-    // 2. Admin route requires admin password.
+    // 2. Host check (Item H) rejects missing/non-loopback Host with 403 on /v1/ads/outside-changes,
+    //    and with a valid Host the admin route requires the admin password (401).
+    let mut bad_host = Request::builder()
+        .uri("/v1/ads/outside-changes")
+        .header("host", "evil.example:8737")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    bad_host.extensions_mut().insert(ConnectInfo(peer));
+    let bad_host_resp = app.clone().oneshot(bad_host).await.unwrap();
+    assert_eq!(bad_host_resp.status(), StatusCode::FORBIDDEN);
+
     let mut unauth = Request::builder()
         .uri("/v1/ads/outside-changes")
+        .header("host", "localhost:8737")
         .body(axum::body::Body::empty())
         .unwrap();
     unauth.extensions_mut().insert(ConnectInfo(peer));
@@ -2088,6 +2107,7 @@ max_cpc_cents = 300
     // 3. Authenticated admin route returns OutsideChangesReport with first_run and last_full_check.
     let mut auth_req = Request::builder()
         .uri("/v1/ads/outside-changes")
+        .header("host", "localhost:8737")
         .header("authorization", format!("Bearer {admin_token}"))
         .body(axum::body::Body::empty())
         .unwrap();
@@ -2108,6 +2128,7 @@ max_cpc_cents = 300
     let mut trigger_req = Request::builder()
         .method("POST")
         .uri("/v1/ads/outside-changes/check")
+        .header("host", "localhost:8737")
         .header("authorization", format!("Bearer {admin_token}"))
         .body(axum::body::Body::empty())
         .unwrap();
@@ -2123,6 +2144,14 @@ max_cpc_cents = 300
     // 5. Test live CLI `icy ads outside-changes --gateway-url` AND offline `--db`.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let live_port_addr = listener.local_addr().unwrap();
+    gateway
+        .ads_service()
+        .expect("ads")
+        .rebind_webauthn(
+            &format!("http://localhost:{}", live_port_addr.port()),
+            Some(&admin_token),
+        )
+        .expect("rebind bound port for TCP Host check");
     let server_app = build_router(
         Arc::clone(&gateway),
         ServerConfig::for_gateway(&gateway).with_admin_token(Some(admin_token.clone())),
