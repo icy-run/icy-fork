@@ -675,12 +675,13 @@ impl SqliteStore {
         let mut inserted = Vec::new();
         for finding in findings {
             let res = sqlx::query(
-                "INSERT OR IGNORE INTO ads_outside_changes ( \
+                "INSERT INTO ads_outside_changes ( \
                      finding_id, account_handle, profile_id, entity_type, entity_id, \
                      field, old_value_json, new_value_json, seen_at_utc, \
                      baseline_captured_at_utc, baseline_picture_id, dedupe_key, \
                      seal, alerted_at_utc \
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL) \
+                 ON CONFLICT(dedupe_key) DO NOTHING",
             )
             .bind(&finding.finding_id)
             .bind(&finding.account_handle)

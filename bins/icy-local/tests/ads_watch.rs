@@ -2948,3 +2948,305 @@ interval_secs = 300
     assert_eq!(check_set.status, CheckStatus::Pass);
     assert!(check_set.detail.contains("outside copy configured"));
 }
+
+#[tokio::test]
+async fn review_watcher_reconciliation_rollback_alert_retry_and_profile_limit() {
+    struct FlakyAlertSink {
+        fail: AtomicBool,
+        delivered: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl AdsAlertSink for FlakyAlertSink {
+        async fn send_alert(&self, message: &str) -> AlertDispatchReport {
+            if self.fail.load(Ordering::SeqCst) {
+                AlertDispatchReport {
+                    delivered: Vec::new(),
+                    failed: vec![("slack".to_owned(), "503 transient outage".to_owned())],
+                }
+            } else {
+                self.delivered.lock().unwrap().push(message.to_owned());
+                AlertDispatchReport {
+                    delivered: vec!["slack".to_owned()],
+                    failed: Vec::new(),
+                }
+            }
+        }
+        fn has_channels(&self) -> bool {
+            true
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SqliteStore::open_in_memory().await.expect("sqlite");
+    let device = DeviceKeyPair::generate("dev-f09-watch");
+    let (spend_kp, _) = SpendReceiptKeyPair::load_or_generate(tmp.path()).expect("spend key");
+    let seal_key = WatchSealKey::from_device_key(&device);
+    let cfg = sample_ads_config("amazon_ads_acme", &tmp.path().join("ctx.json"));
+
+    let mut pic1 = AccountWatchPicture::default();
+    pic1.campaigns.insert(
+        "camp-1".to_owned(),
+        build_campaign(
+            "camp-1",
+            "ENABLED",
+            10_000,
+            None,
+            Some("MANUAL"),
+            BTreeMap::new(),
+        ),
+    );
+    let mock_client = Arc::new(MockWatchClient::new(pic1.clone()));
+    let flaky_alerts = Arc::new(FlakyAlertSink {
+        fail: AtomicBool::new(true),
+        delivered: Mutex::new(Vec::new()),
+    });
+
+    let watcher = AdsOutsideWatcher::new(
+        cfg.clone(),
+        store.clone(),
+        mock_client.clone(),
+        seal_key.clone(),
+        spend_kp.verifying_key(),
+        flaky_alerts.clone(),
+        false,
+    );
+
+    // First run establishes baseline ($100.00).
+    let r1 = watcher.check_account("acme").await.expect("first run");
+    assert_eq!(r1.status, WatchRunStatus::FirstRun);
+
+    // 1. Outside change ($100 -> $500) followed by legitimate icy decrease ($500 -> $450)
+    //    recorded in a signed spend_receipt carrying preflight_context.current_budget_cents = 50000!
+    //    Even though live budget is $450 (matching the receipt's new value!), the watcher MUST NOT
+    //    let the later icy write mask the earlier $100 -> $500 outside change!
+    {
+        let args = budget_update_args("camp-1", "450.00");
+        let args_sha = canonical_jcs_sha256(&args).unwrap();
+        let sk = spend_kp.signing_key().clone();
+        let kid = spend_kp.key_id();
+        store
+            .append_spend_receipt(PROFILE_ID, move |prev| -> Result<_, LocalError> {
+                let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+                let payload = SpendReceiptPayload {
+                    schema_version: SPEND_RECEIPT_SCHEMA_VERSION.to_owned(),
+                    receipt_id: Uuid::now_v7().to_string(),
+                    prev_receipt_sha256: prev,
+                    timestamp_utc: now.clone(),
+                    actor: ActorRecord {
+                        principal_id: "ppc-bot".to_owned(),
+                        agent_group: "ppc_optimizer".to_owned(),
+                        pinned_profile_id: PROFILE_ID.to_owned(),
+                        sealed_handle_id: "acme".to_owned(),
+                    },
+                    request: RequestRecord {
+                        mcp_server: "amazon_ads_acme".to_owned(),
+                        tool_name: "campaign_management-update_campaign_budget".to_owned(),
+                        header_profile_id: PROFILE_ID.to_owned(),
+                        canonical_args_sha256: args_sha,
+                        args,
+                    },
+                    policy_evaluation: PolicyEvalRecord {
+                        cedar_version: CEDAR_VERSION.to_owned(),
+                        policy_bundle_sha256: sha256_hex(b"bundle"),
+                        schema_sha256: sha256_hex(b"schema"),
+                        tier: "auto".to_owned(),
+                        decision: "AUTO_ALLOWED".to_owned(),
+                        matched_policy_ids: vec!["permit-safe-budget-update".to_owned()],
+                    },
+                    preflight_context: json!({
+                        "kind": "budget",
+                        "current_budget_cents": 50_000,
+                        "new_budget_cents": 45_000
+                    }),
+                    approval: None,
+                    upstream_response: UpstreamResponseRecord {
+                        executed_at_utc: now,
+                        http_status: Some(200),
+                        amazon_request_id: Some("amz-req-mask".to_owned()),
+                        outcome: "succeeded".to_owned(),
+                        response_sha256: sha256_hex(b"{\"ok\":true}"),
+                    },
+                };
+                let (signed, _, _) = sign_receipt_with_jcs(payload, &sk, &kid)
+                    .map_err(|e| LocalError::Gateway(e.to_string()))?;
+                Ok(signed)
+            })
+            .await
+            .expect("append masked receipt");
+    }
+
+    let mut pic2 = AccountWatchPicture::default();
+    pic2.campaigns.insert(
+        "camp-1".to_owned(),
+        build_campaign(
+            "camp-1",
+            "ENABLED",
+            45_000,
+            None,
+            Some("MANUAL"),
+            BTreeMap::new(),
+        ),
+    );
+    mock_client.set_picture(pic2.clone());
+
+    // Alerts currently fail (flaky_alerts.fail == true) -> finding recorded with alerted_at_utc = NULL.
+    let r2 = watcher.check_account("acme").await.expect("second run");
+    assert_eq!(
+        r2.status,
+        WatchRunStatus::ChangesDetected,
+        "subsequent icy write must NOT mask earlier $100 -> $500 outside change"
+    );
+    assert!(
+        r2.new_findings.iter().any(|f| {
+            f.entity_id == "camp-1"
+                && f.field == "budget"
+                && f.old_value_json.as_deref() == Some("10000")
+                && f.new_value_json.as_deref() == Some("50000")
+        }),
+        "expected $100 -> $500 outside finding, got {:?}",
+        r2.new_findings
+    );
+    assert_eq!(
+        flaky_alerts.delivered.lock().unwrap().len(),
+        0,
+        "alert failed during transient outage"
+    );
+
+    // 2. Alert channel recovers -> next clean check MUST retry and deliver the unalerted finding!
+    flaky_alerts.fail.store(false, Ordering::SeqCst);
+    let r3 = watcher.check_account("acme").await.expect("third run");
+    assert_eq!(r3.status, WatchRunStatus::Ok);
+    assert_eq!(
+        flaky_alerts.delivered.lock().unwrap().len(),
+        1,
+        "unalerted sealed outside-change finding must be retried once alert channel recovers"
+    );
+    // And a fourth clean check must NOT re-deliver the already-alerted finding!
+    let r4 = watcher.check_account("acme").await.expect("fourth run");
+    assert_eq!(r4.status, WatchRunStatus::Ok);
+    assert_eq!(
+        flaky_alerts.delivered.lock().unwrap().len(),
+        1,
+        "already-alerted finding must not repeat"
+    );
+
+    // 3. Picture rollback after a CheckFailed / Incomplete run MUST be detected as Tampered!
+    //    Save sealed pic at watermark=1, advance to a newer sealed pic at the SAME watermark=1
+    //    (so SQLite's monotonic-watermark trigger does not block the rollback), then fail one check
+    //    and roll ads_watch_pictures back to the older sealed picture!
+    let saved_pic_old = store.get_watch_picture("acme").await.unwrap().unwrap();
+    let mut pic3 = AccountWatchPicture::default();
+    pic3.campaigns.insert(
+        "camp-1".to_owned(),
+        build_campaign(
+            "camp-1",
+            "PAUSED",
+            45_000,
+            None,
+            Some("MANUAL"),
+            BTreeMap::new(),
+        ),
+    );
+    mock_client.set_picture(pic3.clone());
+    let r_adv = watcher.check_account("acme").await.expect("advance pic");
+    assert_eq!(r_adv.status, WatchRunStatus::ChangesDetected);
+
+    mock_client.set_error(WatchReadError::CheckFailed("HTTP 503".to_owned()));
+    let r_fail = watcher.check_account("acme").await.expect("failed run");
+    assert_eq!(r_fail.status, WatchRunStatus::CheckFailed);
+
+    // Attacker restores older sealed saved_pic_old (same watermark_receipt_seq!) into ads_watch_pictures!
+    sqlx::query(
+        "UPDATE ads_watch_pictures \
+         SET picture_id = ?1, captured_at_utc = ?2, watermark_receipt_seq = ?3, \
+             picture_sha256 = ?4, picture_json = ?5, seal = ?6 \
+         WHERE account_handle = 'acme'",
+    )
+    .bind(&saved_pic_old.picture_id)
+    .bind(&saved_pic_old.captured_at_utc)
+    .bind(saved_pic_old.watermark_receipt_seq)
+    .bind(&saved_pic_old.picture_sha256)
+    .bind(&saved_pic_old.picture_json)
+    .bind(&saved_pic_old.seal)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let rep_after_rollback = watcher.report(None, None).await.expect("report");
+    assert!(
+        rep_after_rollback.tampered_rows >= 1
+            && rep_after_rollback
+                .accounts
+                .iter()
+                .any(|a| a.account_handle == "acme" && !a.seal_valid && a.status == "tampered"),
+        "picture rollback after CheckFailed must be flagged as tampered in report: {rep_after_rollback:?}"
+    );
+    mock_client.set_picture(pic2);
+    let r_tamper = watcher.check_account("acme").await.expect("tamper check");
+    assert_eq!(
+        r_tamper.status,
+        WatchRunStatus::Tampered,
+        "picture rollback after CheckFailed must be caught as Tampered by check_account"
+    );
+
+    // 4. profile_id filter on GET /v1/ads/outside-changes MUST filter BEFORE applying SQL LIMIT!
+    //    Insert a newer finding on another profile ("prof-beta-999") so LIMIT 1 without SQL
+    //    profile_id filtering would hide acme's older finding!
+    let mut beta_finding = icy_store_sqlite::ads_watch::OutsideChangeRow {
+        seq: 0,
+        finding_id: Uuid::now_v7().to_string(),
+        account_handle: "beta".to_owned(),
+        profile_id: "prof-beta-999".to_owned(),
+        entity_type: icy_store_sqlite::ads_watch::WatchEntityType::Campaign,
+        entity_id: "camp-beta".to_owned(),
+        field: "state".to_owned(),
+        old_value_json: Some("\"ENABLED\"".to_owned()),
+        new_value_json: Some("\"PAUSED\"".to_owned()),
+        seen_at_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        baseline_captured_at_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        baseline_picture_id: "pic-beta-1".to_owned(),
+        dedupe_key: "beta-dedupe-key-1".to_owned(),
+        seal: String::new(),
+        alerted_at_utc: None,
+    };
+    beta_finding.seal = seal_key.seal_finding(&beta_finding);
+    let mut beta_pic = icy_store_sqlite::ads_watch::WatchPictureRow {
+        account_handle: "beta".to_owned(),
+        profile_id: "prof-beta-999".to_owned(),
+        picture_id: "pic-beta-2".to_owned(),
+        captured_at_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        watermark_receipt_seq: 0,
+        picture_sha256: sha256_hex(b"{}"),
+        picture_json: "{}".to_owned(),
+        seal: String::new(),
+    };
+    beta_pic.seal = seal_key.seal_picture(&beta_pic);
+    let mut beta_run = icy_store_sqlite::ads_watch::WatchRunRow {
+        seq: 0,
+        run_id: Uuid::now_v7().to_string(),
+        account_handle: "beta".to_owned(),
+        profile_id: "prof-beta-999".to_owned(),
+        status: WatchRunStatus::ChangesDetected,
+        started_at_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        finished_at_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        detail: "beta change".to_owned(),
+        last_full_check_at_utc: Some(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)),
+        picture_id: Some(beta_pic.picture_id.clone()),
+        picture_sha256: Some(beta_pic.picture_sha256.clone()),
+        findings_count: 1,
+        seal: String::new(),
+    };
+    beta_run.seal = seal_key.seal_run(&beta_run);
+    store
+        .record_watch_full_check(&beta_pic, &beta_run, &[beta_finding])
+        .await
+        .unwrap();
+
+    // Query via AdsOutsideWatcher::report_filtered (used by GET /v1/ads/outside-changes?profile_id=...&limit=1)
+    let filtered = watcher
+        .report_filtered(None, Some(PROFILE_ID), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(filtered.findings.len(), 1);
+    assert_eq!(filtered.findings[0].profile_id, PROFILE_ID);
+}

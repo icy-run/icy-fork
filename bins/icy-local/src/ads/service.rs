@@ -1306,9 +1306,21 @@ impl AdsService {
         account_filter: Option<&str>,
         limit: Option<u32>,
     ) -> Result<OutsideChangesReport, AdsApiError> {
+        self.outside_changes_report_filtered(account_filter, None, limit)
+            .await
+    }
+
+    /// Returns the outside-change status and findings report with optional `account` and
+    /// `profile_id` SQL filters applied before `limit`.
+    pub async fn outside_changes_report_filtered(
+        &self,
+        account_filter: Option<&str>,
+        profile_filter: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<OutsideChangesReport, AdsApiError> {
         let mut report = self
             .outside_watcher
-            .report(account_filter, limit)
+            .report_filtered(account_filter, profile_filter, limit)
             .await
             .map_err(AdsApiError::from_local)?;
         report.outside_check_secs = self.effective_config().outside_check_secs;

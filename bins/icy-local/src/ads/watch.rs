@@ -876,6 +876,7 @@ impl AdsOutsideWatcher {
         let reconciled = reconcile_pictures(
             &prev_picture,
             &live_picture,
+            &prev_pic_row.captured_at_utc,
             &receipts,
             &in_flight,
             start_seq,
@@ -970,20 +971,45 @@ impl AdsOutsideWatcher {
             .record_watch_full_check(&next_pic_row, &run, &finding_rows)
             .await?;
 
-        // 6. Dispatch alerts ONLY for newly inserted (non-duplicate) findings.
-        if !newly_inserted.is_empty() {
-            let alert_text =
-                format_outside_changes_alert(account_handle, &account.profile_id, &newly_inserted);
-            let dispatch = self.alerts.send_alert(&alert_text).await;
+        // 6. Dispatch alerts for newly inserted findings AND retry any earlier sealed unalerted
+        //    findings whose alert delivery previously failed during a transient outage.
+        if !self.alerts.has_channels() {
             let now = Utc::now();
-            // Mark findings alerted once dispatched (or when no alert channels are configured so
-            // they are not queued forever, while remaining visible on the Ads page/route/CLI).
-            if !self.alerts.has_channels() || !dispatch.delivered.is_empty() {
-                for finding in &newly_inserted {
-                    let _ = self
-                        .store
-                        .mark_outside_change_alerted(&finding.finding_id, now)
-                        .await;
+            for finding in &newly_inserted {
+                let _ = self
+                    .store
+                    .mark_outside_change_alerted(&finding.finding_id, now)
+                    .await;
+            }
+        } else {
+            let unalerted = self
+                .store
+                .list_outside_changes(&OutsideChangeFilter {
+                    account_handle: Some(account_handle.to_owned()),
+                    profile_id: Some(account.profile_id.clone()),
+                    unalerted_only: true,
+                    limit: None,
+                })
+                .await?;
+            let valid_unalerted: Vec<OutsideChangeRow> = unalerted
+                .into_iter()
+                .filter(|f| self.seal_key.verify_finding(f))
+                .collect();
+            if !valid_unalerted.is_empty() {
+                let alert_text = format_outside_changes_alert(
+                    account_handle,
+                    &account.profile_id,
+                    &valid_unalerted,
+                );
+                let dispatch = self.alerts.send_alert(&alert_text).await;
+                if !dispatch.delivered.is_empty() {
+                    let now = Utc::now();
+                    for finding in &valid_unalerted {
+                        let _ = self
+                            .store
+                            .mark_outside_change_alerted(&finding.finding_id, now)
+                            .await;
+                    }
                 }
             }
         }
@@ -1028,12 +1054,14 @@ impl AdsOutsideWatcher {
                     return Some("saved watch picture account/profile binding mismatch".to_owned());
                 }
                 if let Some(run) = latest
-                    && run.status.is_full_check()
+                    && (run.status.is_full_check()
+                        || run.picture_id.is_some()
+                        || run.picture_sha256.is_some())
                     && (run.picture_id.as_deref() != Some(pic.picture_id.as_str())
                         || run.picture_sha256.as_deref() != Some(pic.picture_sha256.as_str()))
                 {
                     return Some(
-                        "saved watch picture disagrees with latest sealed full-check run (possible picture rollback)".to_owned(),
+                        "saved watch picture disagrees with latest sealed watch run (possible picture rollback)".to_owned(),
                     );
                 }
                 None
@@ -1051,11 +1079,23 @@ impl AdsOutsideWatcher {
         account_filter: Option<&str>,
         limit: Option<u32>,
     ) -> LocalResult<OutsideChangesReport> {
+        self.report_filtered(account_filter, None, limit).await
+    }
+
+    /// Builds the full status + findings report applying optional `account` and `profile_id`
+    /// filters inside SQLite BEFORE applying `limit`.
+    pub async fn report_filtered(
+        &self,
+        account_filter: Option<&str>,
+        profile_filter: Option<&str>,
+        limit: Option<u32>,
+    ) -> LocalResult<OutsideChangesReport> {
         let cfg = self.current_config();
         let accounts: Vec<(String, String)> = cfg
             .accounts
             .iter()
             .filter(|(handle, _)| account_filter.is_none_or(|f| f == handle.as_str()))
+            .filter(|(_, acct)| profile_filter.is_none_or(|p| p == acct.profile_id.as_str()))
             .map(|(handle, acct)| (handle.clone(), acct.profile_id.clone()))
             .collect();
 
@@ -1066,7 +1106,7 @@ impl AdsOutsideWatcher {
             cfg.outside_check_secs,
             self.outside_copy_configured,
             account_filter,
-            None,
+            profile_filter,
             limit.or(Some(DEFAULT_OUTSIDE_CHANGES_LIMIT)),
         )
         .await
@@ -1134,7 +1174,11 @@ pub async fn build_outside_changes_report(
         let pic_ok = pic.is_none_or(|p| seal_key.verify_picture(p));
         let run_ok = run.is_none_or(|r| seal_key.verify_run(r));
         let rollback_bad = match (pic, run) {
-            (Some(p), Some(r)) if r.status.is_full_check() => {
+            (Some(p), Some(r))
+                if r.status.is_full_check()
+                    || r.picture_id.is_some()
+                    || r.picture_sha256.is_some() =>
+            {
                 r.picture_id.as_deref() != Some(p.picture_id.as_str())
                     || r.picture_sha256.as_deref() != Some(p.picture_sha256.as_str())
             }
@@ -1316,6 +1360,15 @@ struct ReconcileResult {
 enum ReceiptOutcomeKind {
     Succeeded,
     Unknown,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedReceiptTransition {
+    outcome: ReceiptOutcomeKind,
+    observed_before_cents: Option<i64>,
+    new_cents: i64,
+    timestamp_utc: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1323,8 +1376,10 @@ struct ExtractedIcyChange {
     seq: i64,
     entity_type: WatchEntityType,
     entity_id: String,
+    observed_before_cents: Option<i64>,
     new_cents: i64,
     outcome: ReceiptOutcomeKind,
+    timestamp_utc: String,
 }
 
 fn extract_receipt_change(
@@ -1359,7 +1414,9 @@ fn extract_receipt_change(
     let outcome = match payload.upstream_response.outcome.as_str() {
         "succeeded" => ReceiptOutcomeKind::Succeeded,
         "unknown" => ReceiptOutcomeKind::Unknown,
-        // Refused writes NEVER explain a change observed on Amazon.
+        // Refused writes never explain their requested new_cents, but their signed
+        // preflight_context still proves what live value Amazon held right before the attempt.
+        "failed" => ReceiptOutcomeKind::Refused,
         _ => return None,
     };
     let parsed = parse_guarded_args(
@@ -1369,20 +1426,38 @@ fn extract_receipt_change(
     )
     .ok()?;
     match parsed {
-        ParsedAdsRequest::UpdateCampaignBudget(b) => Some(ExtractedIcyChange {
-            seq: row.seq,
-            entity_type: WatchEntityType::Campaign,
-            entity_id: b.campaign_id,
-            new_cents: b.new_budget_cents,
-            outcome,
-        }),
-        ParsedAdsRequest::UpdateTargetBid(b) => Some(ExtractedIcyChange {
-            seq: row.seq,
-            entity_type: WatchEntityType::Target,
-            entity_id: b.target_id,
-            new_cents: b.new_bid_cents,
-            outcome,
-        }),
+        ParsedAdsRequest::UpdateCampaignBudget(b) => {
+            let observed_before_cents = payload
+                .preflight_context
+                .get("current_budget_cents")
+                .and_then(Value::as_i64)
+                .filter(|&v| v > 0);
+            Some(ExtractedIcyChange {
+                seq: row.seq,
+                entity_type: WatchEntityType::Campaign,
+                entity_id: b.campaign_id,
+                observed_before_cents,
+                new_cents: b.new_budget_cents,
+                outcome,
+                timestamp_utc: payload.timestamp_utc,
+            })
+        }
+        ParsedAdsRequest::UpdateTargetBid(b) => {
+            let observed_before_cents = payload
+                .preflight_context
+                .get("current_bid_cents")
+                .and_then(Value::as_i64)
+                .filter(|&v| v > 0);
+            Some(ExtractedIcyChange {
+                seq: row.seq,
+                entity_type: WatchEntityType::Target,
+                entity_id: b.target_id,
+                observed_before_cents,
+                new_cents: b.new_bid_cents,
+                outcome,
+                timestamp_utc: payload.timestamp_utc,
+            })
+        }
         ParsedAdsRequest::DeleteCampaign(_) => None,
     }
 }
@@ -1424,57 +1499,129 @@ enum FieldReconcile {
     Unexplained { expected_old: Option<i64> },
 }
 
+struct FieldReconcileResult {
+    intermediate_outside_changes: Vec<(Option<i64>, i64)>,
+    final_outcome: FieldReconcile,
+}
+
 /// Evaluates whether a guarded numeric field (campaign daily `budget` or target `bid`) transitioning
 /// from `prev_val` to `live_val` is explained by finalized receipts or concurrent in-flight attempts.
+///
+/// Also inspects each signed receipt's `observed_before_cents` (from `preflight_context`) in sequence
+/// order so a later legitimate icy write can NEVER mask an earlier outside change on Amazon.
 fn reconcile_icy_mutable_amount(
     prev_val: Option<i64>,
     live_val: Option<i64>,
-    r_before: &[(ReceiptOutcomeKind, i64)],
-    r_during: &[(ReceiptOutcomeKind, i64)],
+    prev_captured_at_utc: &str,
+    r_before: &[ObservedReceiptTransition],
+    r_during: &[ObservedReceiptTransition],
     in_flight_targets: &[i64],
-) -> FieldReconcile {
+) -> FieldReconcileResult {
+    let mut intermediate_outside_changes = Vec::new();
     // Compute E = set of valid states after all receipts committed before read started.
     let mut expected_set: BTreeSet<Option<i64>> = BTreeSet::new();
     expected_set.insert(prev_val);
     let mut latest_deterministic: Option<i64> = prev_val;
+    let mut saw_transition_after_baseline = false;
 
-    for &(outcome, target_cents) in r_before {
-        match outcome {
+    for tr in r_before {
+        // When the previous watch check read Amazon concurrently with an in-progress icy write
+        // (`r_during`), the saved baseline already holds that write's `new_cents` while keeping
+        // the earlier `watermark_receipt_seq`. Skip re-checking `observed_before_cents` on that
+        // already-incorporated leading receipt so it never triggers a false positive on the next run.
+        if !saw_transition_after_baseline
+            && tr.outcome == ReceiptOutcomeKind::Succeeded
+            && Some(tr.new_cents) == prev_val
+            && receipt_not_after_baseline(&tr.timestamp_utc, prev_captured_at_utc)
+        {
+            continue;
+        }
+        saw_transition_after_baseline = true;
+        if let Some(obs) = tr.observed_before_cents
+            && !expected_set.contains(&Some(obs))
+        {
+            intermediate_outside_changes.push((latest_deterministic, obs));
+            expected_set.clear();
+            expected_set.insert(Some(obs));
+            latest_deterministic = Some(obs);
+        }
+        match tr.outcome {
             ReceiptOutcomeKind::Succeeded => {
                 expected_set.clear();
-                expected_set.insert(Some(target_cents));
-                latest_deterministic = Some(target_cents);
+                expected_set.insert(Some(tr.new_cents));
+                latest_deterministic = Some(tr.new_cents);
             }
             ReceiptOutcomeKind::Unknown => {
-                expected_set.insert(Some(target_cents));
+                expected_set.insert(Some(tr.new_cents));
             }
+            ReceiptOutcomeKind::Refused => {}
         }
     }
 
-    if expected_set.contains(&live_val) {
-        return FieldReconcile::Explained;
+    // Check receipts that committed while our unlocked Amazon read was in progress too, so any
+    // outside change seen in their preflight_context is still reported.
+    let mut during_expected = expected_set.clone();
+    let mut during_latest = latest_deterministic;
+    let mut possible_during_live = expected_set.clone();
+    for tr in r_during {
+        if let Some(obs) = tr.observed_before_cents
+            && !during_expected.contains(&Some(obs))
+        {
+            intermediate_outside_changes.push((during_latest, obs));
+            during_expected.clear();
+            during_expected.insert(Some(obs));
+            during_latest = Some(obs);
+            possible_during_live.insert(Some(obs));
+        }
+        match tr.outcome {
+            ReceiptOutcomeKind::Succeeded => {
+                during_expected.clear();
+                during_expected.insert(Some(tr.new_cents));
+                during_latest = Some(tr.new_cents);
+                possible_during_live.insert(Some(tr.new_cents));
+            }
+            ReceiptOutcomeKind::Unknown => {
+                during_expected.insert(Some(tr.new_cents));
+                possible_during_live.insert(Some(tr.new_cents));
+            }
+            ReceiptOutcomeKind::Refused => {}
+        }
     }
 
-    // Check receipts that committed while our unlocked Amazon read was in progress.
-    let mut during_set = expected_set.clone();
-    for &(_, target_cents) in r_during {
-        during_set.insert(Some(target_cents));
-    }
-    if during_set.contains(&live_val) {
-        return FieldReconcile::Explained;
+    if expected_set.contains(&live_val) || possible_during_live.contains(&live_val) {
+        return FieldReconcileResult {
+            intermediate_outside_changes,
+            final_outcome: FieldReconcile::Explained,
+        };
     }
 
     // Check concurrent IN_FLIGHT attempts that have not finalized into spend_receipts yet.
     if let Some(live_cents) = live_val
         && in_flight_targets.contains(&live_cents)
     {
-        return FieldReconcile::ExplainedByInFlight {
-            keep_baseline: latest_deterministic,
+        return FieldReconcileResult {
+            intermediate_outside_changes,
+            final_outcome: FieldReconcile::ExplainedByInFlight {
+                keep_baseline: latest_deterministic,
+            },
         };
     }
 
-    FieldReconcile::Unexplained {
-        expected_old: latest_deterministic,
+    FieldReconcileResult {
+        intermediate_outside_changes,
+        final_outcome: FieldReconcile::Unexplained {
+            expected_old: during_latest,
+        },
+    }
+}
+
+fn receipt_not_after_baseline(receipt_ts: &str, baseline_ts: &str) -> bool {
+    match (
+        DateTime::parse_from_rfc3339(receipt_ts),
+        DateTime::parse_from_rfc3339(baseline_ts),
+    ) {
+        (Ok(r), Ok(b)) => r.with_timezone(&Utc) <= b.with_timezone(&Utc),
+        _ => false,
     }
 }
 
@@ -1482,6 +1629,7 @@ fn reconcile_icy_mutable_amount(
 fn reconcile_pictures(
     prev: &AccountWatchPicture,
     live: &AccountWatchPicture,
+    prev_captured_at_utc: &str,
     receipts: &[SpendReceiptRow],
     in_flight: &[InFlightAttemptBrief],
     start_seq: i64,
@@ -1489,23 +1637,23 @@ fn reconcile_pictures(
     spend_verifying_key: &VerifyingKey,
     now: DateTime<Utc>,
 ) -> ReconcileResult {
-    let mut r_before_map: BTreeMap<(WatchEntityType, String), Vec<(ReceiptOutcomeKind, i64)>> =
+    let mut r_before_map: BTreeMap<(WatchEntityType, String), Vec<ObservedReceiptTransition>> =
         BTreeMap::new();
-    let mut r_during_map: BTreeMap<(WatchEntityType, String), Vec<(ReceiptOutcomeKind, i64)>> =
+    let mut r_during_map: BTreeMap<(WatchEntityType, String), Vec<ObservedReceiptTransition>> =
         BTreeMap::new();
     for row in receipts {
         if let Some(ch) = extract_receipt_change(row, advertiser_account_id, spend_verifying_key) {
             let key = (ch.entity_type, ch.entity_id);
+            let tr = ObservedReceiptTransition {
+                outcome: ch.outcome,
+                observed_before_cents: ch.observed_before_cents,
+                new_cents: ch.new_cents,
+                timestamp_utc: ch.timestamp_utc,
+            };
             if ch.seq <= start_seq {
-                r_before_map
-                    .entry(key)
-                    .or_default()
-                    .push((ch.outcome, ch.new_cents));
+                r_before_map.entry(key).or_default().push(tr);
             } else {
-                r_during_map
-                    .entry(key)
-                    .or_default()
-                    .push((ch.outcome, ch.new_cents));
+                r_during_map.entry(key).or_default().push(tr);
             }
         }
     }
@@ -1598,6 +1746,7 @@ fn reconcile_pictures(
                     cid,
                     old_c,
                     new_c,
+                    prev_captured_at_utc,
                     r_before,
                     r_during,
                     inf,
@@ -1694,13 +1843,24 @@ fn reconcile_pictures(
                 let r_during = r_during_map.get(&key).map(Vec::as_slice).unwrap_or(&[]);
                 let inf = in_flight_map.get(&key).map(Vec::as_slice).unwrap_or(&[]);
 
-                match reconcile_icy_mutable_amount(
+                let rec = reconcile_icy_mutable_amount(
                     old_t.bid_cents,
                     new_t.bid_cents,
+                    prev_captured_at_utc,
                     r_before,
                     r_during,
                     inf,
-                ) {
+                );
+                for (old_exp, obs_new) in rec.intermediate_outside_changes {
+                    diffs.push(RawDiff {
+                        entity_type: WatchEntityType::Target,
+                        entity_id: tid.clone(),
+                        field: "bid".to_owned(),
+                        old_value_json: old_exp.map(|c| c.to_string()),
+                        new_value_json: Some(obs_new.to_string()),
+                    });
+                }
+                match rec.final_outcome {
                     FieldReconcile::Explained => {}
                     FieldReconcile::ExplainedByInFlight { keep_baseline } => {
                         if let Some(target_base) = next_baseline.targets.get_mut(tid) {
@@ -1756,8 +1916,9 @@ fn diff_campaign_budgets(
     campaign_id: &str,
     old_c: &CampaignSnapshot,
     new_c: &CampaignSnapshot,
-    r_before: &[(ReceiptOutcomeKind, i64)],
-    r_during: &[(ReceiptOutcomeKind, i64)],
+    prev_captured_at_utc: &str,
+    r_before: &[ObservedReceiptTransition],
+    r_during: &[ObservedReceiptTransition],
     in_flight_targets: &[i64],
     diffs: &mut Vec<RawDiff>,
     next_baseline_campaign: Option<&mut CampaignSnapshot>,
@@ -1768,8 +1929,24 @@ fn diff_campaign_budgets(
     if old_daily.is_some() || new_daily.is_some() {
         let old_val = old_daily.and_then(|b| b.value_cents);
         let new_val = new_daily.and_then(|b| b.value_cents);
-        match reconcile_icy_mutable_amount(old_val, new_val, r_before, r_during, in_flight_targets)
-        {
+        let rec = reconcile_icy_mutable_amount(
+            old_val,
+            new_val,
+            prev_captured_at_utc,
+            r_before,
+            r_during,
+            in_flight_targets,
+        );
+        for (old_exp, obs_new) in rec.intermediate_outside_changes {
+            diffs.push(RawDiff {
+                entity_type: WatchEntityType::Campaign,
+                entity_id: campaign_id.to_owned(),
+                field: "budget".to_owned(),
+                old_value_json: old_exp.map(|c| c.to_string()),
+                new_value_json: Some(obs_new.to_string()),
+            });
+        }
+        match rec.final_outcome {
             FieldReconcile::Explained => {}
             FieldReconcile::ExplainedByInFlight { keep_baseline } => {
                 if let Some(camp) = next_baseline_campaign

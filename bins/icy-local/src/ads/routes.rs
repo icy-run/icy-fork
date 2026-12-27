@@ -971,16 +971,14 @@ async fn handle_outside_changes(
         Err(resp) => return resp,
     };
     match ads
-        .outside_changes_report(query.account.as_deref(), query.limit)
+        .outside_changes_report_filtered(
+            query.account.as_deref(),
+            query.profile_id.as_deref(),
+            query.limit,
+        )
         .await
     {
-        Ok(mut report) => {
-            if let Some(profile) = query.profile_id.as_deref() {
-                report.accounts.retain(|a| a.profile_id == profile);
-                report.findings.retain(|f| f.profile_id == profile);
-            }
-            (StatusCode::OK, Json(report)).into_response()
-        }
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(err) => api_error_response(err),
     }
 }
