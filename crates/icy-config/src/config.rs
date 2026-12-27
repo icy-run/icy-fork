@@ -14,6 +14,7 @@ use regex::Regex;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::amazon_ads::AmazonAdsConfig;
 use crate::error::ConfigError;
 use crate::receipts::ReceiptsConfig;
 
@@ -238,6 +239,9 @@ pub struct IcyConfig {
     /// Optional copies of the newest receipt outside this computer (`[receipts]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipts: Option<ReceiptsConfig>,
+    /// Optional Amazon Ads MCP guardrail (`[amazon_ads]`), off by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amazon_ads: Option<AmazonAdsConfig>,
     /// Named upstream MCP servers (`[upstreams.<name>]`).
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
@@ -988,6 +992,9 @@ impl IcyConfig {
             receipts.validate()?;
         }
         self.validate_upstreams()?;
+        if let Some(amazon_ads) = &self.amazon_ads {
+            amazon_ads.validate(&self.upstreams)?;
+        }
         self.validate_agents()?;
         self.validate_spend_caps()?;
         self.validate_rules()?;
@@ -1239,6 +1246,9 @@ impl IcyConfig {
         own.extend(self.telegram.iter().map(|c| c.token_env.as_str()));
         own.extend(self.discord.iter().map(|c| c.token_env.as_str()));
         own.extend(self.receipts.iter().map(|c| c.token_env.as_str()));
+        if let Some(amazon_ads) = &self.amazon_ads {
+            own.extend(amazon_ads.secret_env_vars());
+        }
         if let Some(slack) = &self.slack {
             own.extend([slack.bot_token_env.as_str(), slack.app_token_env.as_str()]);
         }

@@ -24,6 +24,7 @@ members = [
     "crates/icy-local-stack",
     "crates/icy-sandbox",
     "crates/icy-receipt",
+    "crates/icy-guard",
 ]
 
 [workspace.package]
@@ -43,6 +44,7 @@ icy-approve = { version = "0.2.1", path = "crates/icy-approve" }
 icy-canon = { version = "0.2.1", path = "crates/icy-canon" }
 icy-config = { version = "0.2.1", path = "crates/icy-config" }
 icy-decider = { version = "0.2.1", path = "crates/icy-decider" }
+icy-guard = { version = "0.2.1", path = "crates/icy-guard" }
 icy-intent = { version = "0.2.1", path = "crates/icy-intent" }
 icy-pdp = { version = "0.2.1", path = "crates/icy-pdp" }
 icy-receipt = { version = "0.2.1", path = "crates/icy-receipt" }
@@ -74,6 +76,7 @@ cedar-policy-symcc = "=0.10.0"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 criterion = { version = "0.8.2", features = ["async_tokio"] }
+ctap-hid-fido2 = { version = "3.6", default-features = false, features = ["aws-lc-rs"] }
 dashmap = "6"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pkcs8", "pem", "zeroize"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
@@ -90,16 +93,18 @@ model2vec-rs = { version = "=0.6.1", default-features = false, features = ["loca
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex", "esaxx_fast"] }
 landlock = "0.4.8"
 libc = "0.2.191"
+p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
 proptest = "1.12.0"
 psl = "2.1.281"
 rand = "0.10.5"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "json"] }
 rust_decimal = { version = "1.43.0", features = ["serde", "serde-with-str"] }
-rustix = { version = "1.1.6", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "process", "termios"] }
 schemars = { version = "1.2.3", features = ["derive", "chrono04", "rust_decimal1", "uuid1", "url2", "preserve_order"] }
 seccompiler = "0.5.0"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_jcs = "1.0"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls-aws-lc-rs", "migrate", "macros", "json", "chrono", "uuid"] }
@@ -109,6 +114,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "process", "fs", "signal"] }
 tokio-tungstenite = { version = "0.30.0", features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 toml = "1.2.3"
+totp-rs = { version = "6.0", features = ["otpauth", "gen_secret", "zeroize"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["limit", "trace", "timeout", "set-header", "sensitive-headers", "csrf"] }
 tracing = "0.1.45"
@@ -116,6 +122,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 trybuild = "1.0.128"
 url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
+webauthn-rs = { version = "0.6.3", features = ["attestation", "danger-credential-internals"] }
 windows-sys = { version = "0.61.2", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",

@@ -561,7 +561,7 @@ async fn upgrade_from_020_or_021_with_0013_and_0014_applies_0012_and_preserves_a
     for entry in fs::read_dir(&mig_dir).expect("read migrations dir") {
         let path = entry.expect("entry").path();
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        if name.ends_with(".sql") && !name.starts_with("0012_") {
+        if name.ends_with(".sql") && !name.starts_with("0012_") && name.as_str() < "0015_" {
             legacy_migs.push((name, path));
         }
     }
@@ -809,8 +809,8 @@ async fn upgrade_from_020_or_021_with_0013_and_0014_applies_0012_and_preserves_a
             .expect("post-upgrade migrations");
     assert_eq!(
         migs_after,
-        (1..=14).map(|v| (v, true)).collect::<Vec<_>>(),
-        "all 14 migrations including 0012 must be recorded as successful"
+        (1..=17).map(|v| (v, true)).collect::<Vec<_>>(),
+        "all 17 migrations including 0012, 0015, 0016, and 0017 must be recorded as successful"
     );
 
     let erasure_objects: Vec<(String, String)> = sqlx::query_as(

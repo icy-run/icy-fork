@@ -296,6 +296,31 @@ impl SlackChannel {
         .map_err(|e| failed(e.to_string()))
     }
 
+    /// Sends a one-way operational alert (such as an Amazon Ads outside-change report) to the
+    /// configured Slack channel using raw `rich_text` so Slack never parses untrusted text for
+    /// mentions or links.
+    pub(crate) async fn send_alert(&self, message: &str) -> LocalResult<()> {
+        let body = json!({
+            "channel": self.channel_id,
+            "text": "icy Amazon Ads alert",
+            "unfurl_links": false,
+            "unfurl_media": false,
+            "blocks": [
+                {
+                    "type": "rich_text",
+                    "elements": [{
+                        "type": "rich_text_preformatted",
+                        "elements": [text(clip(message, MAX_ARGS_CHARS))],
+                    }]
+                }
+            ],
+        });
+        self.call("chat.postMessage", &self.bot_token, &body)
+            .await
+            .map(drop)
+            .map_err(|e| LocalError::Gateway(format!("could not post alert on Slack: {e}")))
+    }
+
     /// Applies a `block_actions` payload. `None` if it is not a button on one of icy's questions.
     fn apply_tap(&self, approvals: &ApprovalController, payload: &Value) -> Option<Tap> {
         if payload["type"] != "block_actions"

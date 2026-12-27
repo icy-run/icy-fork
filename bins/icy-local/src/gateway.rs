@@ -56,6 +56,8 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
+use crate::ads::token::LwaTokenManager;
+use crate::ads::{AdsGatewayOptions, AdsService, GuardedWriteOutcome};
 use crate::decider::{DeciderOutcome, NoopDecider, SemanticDecider};
 use crate::decider_context::{self, DeciderContext, ToolOutputLog};
 use crate::discord::{DiscordChannel, DiscordTaskHandle};
@@ -165,6 +167,8 @@ pub struct GatewayOptions {
     /// Optional path to the file-backed SQLite DB, used to append keyed HMAC entries to the
     /// out-of-band `0600` `erased-recipients.log` ledger beside the DB.
     pub db_path: Option<PathBuf>,
+    /// Optional Amazon Ads guard runtime configuration (used only when `[amazon_ads]` is enabled).
+    pub ads_options: Option<AdsGatewayOptions>,
 }
 
 impl GatewayOptions {
@@ -188,7 +192,15 @@ impl GatewayOptions {
             protected_paths: Vec::new(),
             audit_hmac_key: None,
             db_path: None,
+            ads_options: None,
         }
+    }
+
+    /// Configures Amazon Ads guard runtime options (used only when `[amazon_ads]` is present).
+    #[must_use]
+    pub fn with_ads_options(mut self, ads_options: AdsGatewayOptions) -> Self {
+        self.ads_options = Some(ads_options);
+        self
     }
 
     /// Asks through the owner's own Discord bot, with or without the cloud relay.
@@ -286,11 +298,13 @@ pub struct GatewayRuntimeHandle {
     telegram_task: Option<TelegramTaskHandle>,
     slack_task: Option<SlackTaskHandle>,
     discord_task: Option<DiscordTaskHandle>,
+    ads_watch_task: Option<crate::ads::AdsWatchTaskHandle>,
 }
 
 impl GatewayRuntimeHandle {
     /// Gracefully shuts down background tasks (flushing pending audit batches if connected).
     pub async fn shutdown(&mut self) {
+        self.ads_watch_task = None;
         self.telegram_task = None;
         self.slack_task = None;
         self.discord_task = None;
@@ -690,6 +704,7 @@ struct GatewayRelayHandler {
     /// Set when `[cloud] held_actions` is on.
     held_reports: Option<mpsc::UnboundedSender<Uuid>>,
     used_yeses: Arc<held::UsedYeses>,
+    ads_service: Option<Arc<AdsService>>,
 }
 
 impl GatewayRelayHandler {
@@ -807,7 +822,15 @@ impl RelayHandler for GatewayRelayHandler {
                 let reports = self.held_reports.clone();
                 let device_id = self.device_keypair.device_id().to_owned();
                 let scopes = with_workers(&self.agent_parents, &scope);
+                let ads_for_freeze = (scope == FreezeScope::Global)
+                    .then(|| self.ads_service.clone())
+                    .flatten();
                 tokio::spawn(async move {
+                    if let Some(ads) = ads_for_freeze
+                        && let Err(err) = ads.freeze_ads("cloud_freeze", issued_at).await
+                    {
+                        tracing::error!(error = %err, "failed to mirror global cloud freeze into Ads runtime_state");
+                    }
                     cancel_passes(&store, reports.as_ref(), &device_id, &scopes, issued_at).await;
                 });
                 let cancelled = self.approvals.deny_all_pending_for_freeze(&scope);
@@ -1286,6 +1309,7 @@ pub struct Gateway {
     telegram: Option<Arc<TelegramChannel>>,
     slack: Option<Arc<SlackChannel>>,
     discord: Option<Arc<DiscordChannel>>,
+    ads_service: Option<Arc<AdsService>>,
     sse_tx: broadcast::Sender<GatewaySseEvent>,
 }
 
@@ -1350,14 +1374,51 @@ impl Gateway {
         let url_guard = Arc::new(UrlGuard::new(options.url_guard_policy)?);
         let canon = Arc::new(build_canonicalizer(&bundle, Arc::clone(&url_guard))?);
 
-        let (upstreams, pin_report) = UpstreamManager::connect_all(
-            &bundle.config,
-            Arc::clone(&url_guard),
-            &store,
-            &canon,
-            options.upstream_timeout,
-        )
-        .await?;
+        let ads_config_opt = bundle.config.amazon_ads.clone();
+        let mut ads_opts = options.ads_options.unwrap_or_default();
+        let mut pre_reconciled_baseline = None;
+        let (upstreams, pin_report) = if let Some(ads_cfg) = &ads_config_opt {
+            let governance_sealer =
+                crate::ads::changes::GovernanceSealer::from_device_key(&options.device_keypair);
+            let (effective_cfg, baseline_status) =
+                crate::ads::changes::startup_reconcile_config_baseline(
+                    &store,
+                    &governance_sealer,
+                    ads_cfg,
+                    Utc::now(),
+                )
+                .await
+                .map_err(|e| LocalError::Gateway(e.to_string()))?;
+            let token_mgr = match ads_opts.lwa_token_manager.clone() {
+                Some(mgr) => Arc::new(mgr.with_effective_config(&effective_cfg)),
+                None => Arc::new(LwaTokenManager::new(
+                    &effective_cfg,
+                    options.upstream_timeout,
+                )?),
+            };
+            ads_opts.lwa_token_manager = Some(Arc::clone(&token_mgr));
+            pre_reconciled_baseline = Some((effective_cfg.clone(), baseline_status));
+            let mut effective_connect_config = bundle.config.clone();
+            effective_connect_config.amazon_ads = Some(effective_cfg);
+            UpstreamManager::connect_all_with_ads_tokens(
+                &effective_connect_config,
+                Arc::clone(&url_guard),
+                &store,
+                &canon,
+                options.upstream_timeout,
+                Some(token_mgr),
+            )
+            .await?
+        } else {
+            UpstreamManager::connect_all(
+                &bundle.config,
+                Arc::clone(&url_guard),
+                &store,
+                &canon,
+                options.upstream_timeout,
+            )
+            .await?
+        };
         let upstreams = Arc::new(upstreams);
         tracing::info!(
             upstreams = upstreams.upstream_count(),
@@ -1416,6 +1477,72 @@ impl Gateway {
             ));
         }
 
+        let audit_hmac_key = options
+            .audit_hmac_key
+            .unwrap_or_else(generate_audit_hmac_key);
+        let db_path = options.db_path;
+
+        let icy_policy_sha256_init = {
+            let b = pdp.bundle();
+            hex_encode_32(
+                &canonical_json_sha256(&json!({
+                    "config": &b.config,
+                    "allow": b.allow_policies.to_string(),
+                    "deny": b.deny_policies.to_string(),
+                }))
+                .unwrap_or([0u8; 32]),
+            )
+        };
+        let receipts_outside_copy = pdp.bundle().config.receipts.is_some();
+        let ads_service = match ads_config_opt {
+            Some(ads_cfg) => {
+                if ads_opts.alert_sink.is_none() || ads_opts.watch_alert_sink.is_none() {
+                    let channels = Arc::new(crate::ads::IcyAlertChannels {
+                        slack: slack.clone(),
+                        telegram: telegram.clone(),
+                        discord: discord.clone(),
+                    });
+                    if ads_opts.alert_sink.is_none() {
+                        ads_opts.alert_sink = Some(
+                            Arc::clone(&channels) as Arc<dyn crate::ads::changes::AdsAlertSink>
+                        );
+                    }
+                    if ads_opts.watch_alert_sink.is_none() {
+                        ads_opts.watch_alert_sink =
+                            Some(channels as Arc<dyn crate::ads::watch::AdsAlertSink>);
+                    }
+                }
+                if receipts_outside_copy {
+                    ads_opts.outside_copy_configured = true;
+                }
+                let (svc, recovery) = AdsService::start_with_pre_reconciled_baseline(
+                    ads_cfg,
+                    store.clone(),
+                    Arc::clone(&upstreams),
+                    Arc::clone(&freeze_latch),
+                    &options.device_keypair,
+                    audit_hmac_key.clone(),
+                    icy_policy_sha256_init,
+                    agent_upstream_allowlists.clone(),
+                    ads_opts,
+                    pre_reconciled_baseline,
+                )
+                .await?;
+                if recovery.recovered_in_flight_attempts > 0
+                    || recovery.recovered_orphaned_stages > 0
+                {
+                    tracing::warn!(
+                        in_flight = recovery.recovered_in_flight_attempts,
+                        orphaned = recovery.recovered_orphaned_stages,
+                        "Amazon Ads startup crash recovery completed"
+                    );
+                }
+                Some(svc)
+            }
+            None => None,
+        };
+        let ads_watch_task = ads_service.as_ref().map(|svc| svc.spawn_outside_watcher());
+
         let used_yeses = Arc::new(held::UsedYeses::beside(freeze_latch.state_file())?);
         let mut held_reports = None;
         let (relay, relay_task) = match cloud_cfg {
@@ -1455,6 +1582,7 @@ impl Gateway {
                     agent_parents: Arc::clone(&agent_parents),
                     held_reports: held_reports.clone(),
                     used_yeses: Arc::clone(&used_yeses),
+                    ads_service: ads_service.clone(),
                 });
                 let (handle, task) = RelayHandle::spawn(relay_cfg, handler)?;
                 if let Some((_, changed)) = held_channel {
@@ -1484,11 +1612,6 @@ impl Gateway {
             args_hash_key.clone(),
             options.telemetry_options.unwrap_or_default(),
         )?;
-
-        let audit_hmac_key = options
-            .audit_hmac_key
-            .unwrap_or_else(generate_audit_hmac_key);
-        let db_path = options.db_path;
 
         let gateway = Arc::new(Self {
             device_id,
@@ -1534,6 +1657,7 @@ impl Gateway {
             telegram,
             slack,
             discord,
+            ads_service,
             sse_tx,
         });
 
@@ -1549,6 +1673,7 @@ impl Gateway {
                 telegram_task,
                 slack_task,
                 discord_task,
+                ads_watch_task,
             },
         ))
     }
@@ -1614,6 +1739,12 @@ impl Gateway {
     #[must_use]
     pub fn pdp(&self) -> &Arc<PdpEngine> {
         &self.pdp
+    }
+
+    /// Returns the active Amazon Ads guardrail service when `[amazon_ads]` is configured.
+    #[must_use]
+    pub fn ads_service(&self) -> Option<&Arc<AdsService>> {
+        self.ads_service.as_ref()
     }
 
     /// Returns the dedicated local [`AuditHmacKey`] used to key `audit_log.canonical_args_sha256`
@@ -2106,6 +2237,17 @@ impl Gateway {
             .freeze_latch
             .apply_local(scope.clone(), active, source, now)?;
         if active {
+            if scope == FreezeScope::Global
+                && let Some(ads) = &self.ads_service
+            {
+                ads.freeze_ads(&format!("icy_freeze:{source:?}"), now)
+                    .await
+                    .map_err(|e| {
+                        LocalError::Gateway(format!(
+                            "failed to set Amazon Ads runtime_state.global_freeze: {e}"
+                        ))
+                    })?;
+            }
             for scope in with_workers(&self.agent_parents, &scope) {
                 let _ = self.approvals.deny_all_pending_for_freeze(&scope);
                 let _ = self.leases.revoke_for_freeze(&scope);
@@ -2761,6 +2903,94 @@ impl Gateway {
                     started,
                 )
                 .await;
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 2b: Amazon Ads Guard Dispatch (only when [amazon_ads] guards this upstream)
+        // ---------------------------------------------------------------------
+        if let Some(ads) = &self.ads_service
+            && ads.is_guarded_upstream(upstream_name)
+        {
+            match icy_guard::classify_ads_tool(raw_tool_name) {
+                icy_guard::AdsToolClass::Denied => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    return self
+                        .finish_early_deny(
+                            call_id,
+                            &input.session_id,
+                            &input.agent_id,
+                            input.task_id.as_deref(),
+                            &namespaced_tool,
+                            fallback_args_sha,
+                            format!(
+                                "tool '{raw_tool_name}' is not allowed on guarded Amazon Ads upstream '{upstream_name}'"
+                            ),
+                            vec!["ads_tool_denied".to_owned()],
+                            Some("ICY_ADS_TOOL_DENIED".to_owned()),
+                            None,
+                            started,
+                        )
+                        .await;
+                }
+                icy_guard::AdsToolClass::AllowedRead => {
+                    // Explicitly allowlisted read-only Amazon Ads tools pass to icy's normal checks.
+                }
+                icy_guard::AdsToolClass::GuardedWrite(_) => {
+                    if let Some(rp) = self
+                        .upstreams
+                        .get_tool(&namespaced_tool)
+                        .as_ref()
+                        .and_then(|d| d.rug_pull.as_ref())
+                    {
+                        let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                        return self
+                            .finish_early_deny(
+                                call_id,
+                                &input.session_id,
+                                &input.agent_id,
+                                input.task_id.as_deref(),
+                                &namespaced_tool,
+                                fallback_args_sha,
+                                format!("tool '{}' mutated from pinned digest", rp.namespaced_tool),
+                                vec!["ring0:mcp_tool_rug_pull".to_owned()],
+                                None,
+                                None,
+                                started,
+                            )
+                            .await;
+                    }
+                    if self.is_held_by_watch_only(&input.agent_id, &namespaced_tool) {
+                        let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                        return self
+                            .finish_early_deny(
+                                call_id,
+                                &input.session_id,
+                                &input.agent_id,
+                                input.task_id.as_deref(),
+                                &namespaced_tool,
+                                fallback_args_sha,
+                                "not sent: this agent is watch-only".to_owned(),
+                                vec!["watch_only_ads_write_denied".to_owned()],
+                                Some(ERROR_CODE_WATCH_ONLY.to_owned()),
+                                None,
+                                started,
+                            )
+                            .await;
+                    }
+                    return self
+                        .finish_ads_guarded_write(
+                            Arc::clone(ads),
+                            call_id,
+                            &input,
+                            upstream_name,
+                            raw_tool_name,
+                            &namespaced_tool,
+                            &tool_call.arguments,
+                            started,
+                        )
+                        .await;
+                }
+            }
         }
 
         let mut extracted = extract_call_metadata(raw_tool_name, &tool_call.arguments);
@@ -5424,6 +5654,75 @@ impl Gateway {
             };
         }
 
+        // ---------------------------------------------------------------------
+        // STEP 2b: Amazon Ads Guard Classification (mirrors run_tool_call)
+        // ---------------------------------------------------------------------
+        if let Some(ads) = &self.ads_service
+            && ads.is_guarded_upstream(upstream_name)
+        {
+            match icy_guard::classify_ads_tool(raw_tool_name) {
+                icy_guard::AdsToolClass::Denied => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    let _ = self
+                        .finish_early_deny(
+                            call_id,
+                            &req.session_id,
+                            &req.agent_id,
+                            req.task_id.as_deref(),
+                            &req.namespaced_tool,
+                            fallback_args_sha,
+                            format!(
+                                "tool '{raw_tool_name}' is not allowed on guarded Amazon Ads upstream '{upstream_name}'"
+                            ),
+                            vec!["ads_tool_denied".to_owned()],
+                            Some("ICY_ADS_TOOL_DENIED".to_owned()),
+                            None,
+                            started,
+                        )
+                        .await;
+                    return CheckResponse {
+                        call_id,
+                        verdict: Verdict::Deny,
+                        error_code: Some("ICY_ADS_TOOL_DENIED".to_owned()),
+                        canary_tripped: None,
+                        approved_by: None,
+                        stage_id: None,
+                        reason: None,
+                    };
+                }
+                icy_guard::AdsToolClass::GuardedWrite(_) => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    let _ = self
+                        .finish_early_deny(
+                            call_id,
+                            &req.session_id,
+                            &req.agent_id,
+                            req.task_id.as_deref(),
+                            &req.namespaced_tool,
+                            fallback_args_sha,
+                            format!(
+                                "guarded Amazon Ads write '{raw_tool_name}' cannot be pre-approved via /v1/check; execute through MCP"
+                            ),
+                            vec!["ads_guarded_write_requires_mcp".to_owned()],
+                            Some("ICY_ADS_GUARDED_WRITE_REQUIRES_MCP".to_owned()),
+                            None,
+                            started,
+                        )
+                        .await;
+                    return CheckResponse {
+                        call_id,
+                        verdict: Verdict::Deny,
+                        error_code: Some("ICY_ADS_GUARDED_WRITE_REQUIRES_MCP".to_owned()),
+                        canary_tripped: None,
+                        approved_by: None,
+                        stage_id: None,
+                        reason: None,
+                    };
+                }
+                icy_guard::AdsToolClass::AllowedRead => {}
+            }
+        }
+
         let mut extracted = extract_call_metadata(raw_tool_name, args_map);
         let owner_asks = self.settle_found(&mut extracted, upstream_name, &req.namespaced_tool);
         let unsent_payment = self.complete_payment(&mut extracted, call_id);
@@ -6248,6 +6547,285 @@ impl Gateway {
                 .iter()
                 .any(|protected| path.starts_with(protected))
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_ads_guarded_write(
+        &self,
+        ads: Arc<AdsService>,
+        call_id: Uuid,
+        input: &ToolCallInput,
+        upstream_name: &str,
+        raw_tool_name: &str,
+        namespaced_tool: &str,
+        arguments: &serde_json::Map<String, Value>,
+        started: Instant,
+    ) -> ToolCallOutcome {
+        match ads
+            .handle_guarded_write(
+                call_id,
+                &input.session_id,
+                &input.agent_id,
+                upstream_name,
+                raw_tool_name,
+                arguments,
+            )
+            .await
+        {
+            GuardedWriteOutcome::Denied {
+                reason,
+                reason_ids,
+                error_code,
+                canonical_args_sha256,
+            } => {
+                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                self.finish_early_deny(
+                    call_id,
+                    &input.session_id,
+                    &input.agent_id,
+                    input.task_id.as_deref(),
+                    namespaced_tool,
+                    canonical_args_sha256,
+                    reason,
+                    reason_ids,
+                    error_code,
+                    None,
+                    started,
+                )
+                .await
+            }
+            GuardedWriteOutcome::Staged {
+                stage_id,
+                matched_ids,
+                canonical_args_sha256,
+                expires_at_utc,
+            } => {
+                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let now = Utc::now();
+                let taint_state = self
+                    .store
+                    .get_session_taint(&input.session_id)
+                    .await
+                    .unwrap_or_else(|_| TaintState::clean());
+                let event = EventRecord {
+                    call_id,
+                    session_id: non_empty_or(&input.session_id, "unknown-session"),
+                    agent_id: non_empty_or(&input.agent_id, "unknown-agent"),
+                    upstream: upstream_name.to_owned(),
+                    tool: raw_tool_name.to_owned(),
+                    namespaced_tool: namespaced_tool.to_owned(),
+                    verdict: Verdict::Ask,
+                    target: None,
+                    metadata_json: json!({
+                        "ads_stage_id": stage_id,
+                        "matched_policy_ids": &matched_ids,
+                        "expires_at_utc": &expires_at_utc,
+                        "error_code": icy_guard::ERROR_CODE_ADS_ACTION_STAGED,
+                    }),
+                    created_at: now,
+                };
+                let _ = self.store.record_event(&event).await;
+
+                let audit_args_hmac = self.audit_hmac_key.hmac_audit_args(&canonical_args_sha256);
+                let audit_row = AuditRow {
+                    call_id,
+                    session_id: non_empty_or(&input.session_id, "unknown-session"),
+                    agent_id: non_empty_or(&input.agent_id, "unknown-agent"),
+                    task_id: input.task_id.clone(),
+                    namespaced_tool: namespaced_tool.to_owned(),
+                    canonical_args_sha256: audit_args_hmac,
+                    ring0_verdict: Verdict::Allow,
+                    pdp_verdict: Verdict::Ask,
+                    jev_probs: None,
+                    second_judge_verdict: None,
+                    final_verdict: Verdict::Ask,
+                    decision_status: DecisionStatus::Staged,
+                    taint_state: sanitize_taint_for_audit(taint_state),
+                    latency_ms,
+                    approved_by: None,
+                    sealed_handles_count: 0,
+                    canary_tripped: None,
+                    created_at: now,
+                };
+                let recorded = match self.store.append_audit(&audit_row).await {
+                    Ok(_) => {
+                        self.send_audit_row(audit_row);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::error!(call_id = %call_id, error = %err, "failed to append audit row for staged Ads call");
+                        false
+                    }
+                };
+                ToolCallOutcome {
+                    call_id,
+                    allowed: false,
+                    ring0_verdict: Verdict::Allow,
+                    pdp_verdict: Verdict::Ask,
+                    final_verdict: Verdict::Ask,
+                    decision_status: DecisionStatus::Staged,
+                    dry_run_matched_rules: Vec::new(),
+                    approved_by: None,
+                    upstream_result: None,
+                    denial_reason: Some(format!(
+                        "Amazon Ads write staged for human approval (stage_id={stage_id}, expires_at={expires_at_utc})"
+                    )),
+                    error_code: Some(icy_guard::ERROR_CODE_ADS_ACTION_STAGED.to_owned()),
+                    sealed_handles_count: 0,
+                    canary_tripped: None,
+                    stage_id: Some(stage_id),
+                    earlier: None,
+                    reasons: matched_ids,
+                    watch_only: None,
+                    recorded,
+                    latency_ms,
+                }
+            }
+            GuardedWriteOutcome::AutoExecuted {
+                write_result,
+                signed_receipt,
+                matched_ids,
+                canonical_args_sha256,
+            } => {
+                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let now = Utc::now();
+                let succeeded = write_result.outcome == icy_guard::UpstreamWriteOutcome::Succeeded;
+                let decision_status = if succeeded {
+                    DecisionStatus::AllowedPolicy
+                } else {
+                    DecisionStatus::ErroredFailClosed
+                };
+                let taint_state = self
+                    .store
+                    .get_session_taint(&input.session_id)
+                    .await
+                    .unwrap_or_else(|_| TaintState::clean());
+                let receipt_id = signed_receipt
+                    .as_ref()
+                    .map(|r| r.payload.receipt_id.clone());
+                let event = EventRecord {
+                    call_id,
+                    session_id: non_empty_or(&input.session_id, "unknown-session"),
+                    agent_id: non_empty_or(&input.agent_id, "unknown-agent"),
+                    upstream: upstream_name.to_owned(),
+                    tool: raw_tool_name.to_owned(),
+                    namespaced_tool: namespaced_tool.to_owned(),
+                    verdict: Verdict::Allow,
+                    target: None,
+                    metadata_json: json!({
+                        "ads_tier": "auto",
+                        "matched_policy_ids": &matched_ids,
+                        "outcome": write_result.outcome.as_receipt_outcome(),
+                        "http_status": write_result.http_status,
+                        "receipt_id": &receipt_id,
+                        "response_sha256": &write_result.response_sha256,
+                    }),
+                    created_at: now,
+                };
+                let _ = self.store.record_event(&event).await;
+
+                let audit_args_hmac = self.audit_hmac_key.hmac_audit_args(&canonical_args_sha256);
+                let audit_row = AuditRow {
+                    call_id,
+                    session_id: non_empty_or(&input.session_id, "unknown-session"),
+                    agent_id: non_empty_or(&input.agent_id, "unknown-agent"),
+                    task_id: input.task_id.clone(),
+                    namespaced_tool: namespaced_tool.to_owned(),
+                    canonical_args_sha256: audit_args_hmac,
+                    ring0_verdict: Verdict::Allow,
+                    pdp_verdict: Verdict::Allow,
+                    jev_probs: None,
+                    second_judge_verdict: None,
+                    final_verdict: Verdict::Allow,
+                    decision_status,
+                    taint_state: sanitize_taint_for_audit(taint_state),
+                    latency_ms,
+                    approved_by: None,
+                    sealed_handles_count: 0,
+                    canary_tripped: None,
+                    created_at: now,
+                };
+                let recorded = match self.store.append_audit(&audit_row).await {
+                    Ok(_) => {
+                        self.send_audit_row(audit_row);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::error!(call_id = %call_id, error = %err, "failed to append audit row for auto Ads call");
+                        false
+                    }
+                };
+
+                if succeeded {
+                    let result = json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!(
+                                "Amazon Ads write executed automatically (receipt_id={})",
+                                receipt_id.as_deref().unwrap_or("none")
+                            ),
+                        }],
+                        "structuredContent": {
+                            "outcome": "succeeded",
+                            "receipt_id": receipt_id,
+                            "http_status": write_result.http_status,
+                            "amazon_request_id": write_result.amazon_request_id,
+                            "response_sha256": write_result.response_sha256,
+                            "receipt": signed_receipt,
+                        },
+                    });
+                    ToolCallOutcome {
+                        call_id,
+                        allowed: true,
+                        ring0_verdict: Verdict::Allow,
+                        pdp_verdict: Verdict::Allow,
+                        final_verdict: Verdict::Allow,
+                        decision_status,
+                        dry_run_matched_rules: Vec::new(),
+                        approved_by: None,
+                        upstream_result: Some(result),
+                        denial_reason: None,
+                        error_code: None,
+                        sealed_handles_count: 0,
+                        canary_tripped: None,
+                        stage_id: None,
+                        earlier: None,
+                        reasons: matched_ids,
+                        watch_only: None,
+                        recorded,
+                        latency_ms,
+                    }
+                } else {
+                    let err_code = match write_result.outcome {
+                        icy_guard::UpstreamWriteOutcome::Unknown => "ICY_ADS_UPSTREAM_UNKNOWN",
+                        icy_guard::UpstreamWriteOutcome::NotSent => "ICY_ADS_UPSTREAM_NOT_SENT",
+                        icy_guard::UpstreamWriteOutcome::Refused => "ICY_ADS_UPSTREAM_REFUSED",
+                        icy_guard::UpstreamWriteOutcome::Succeeded => unreachable!(),
+                    };
+                    ToolCallOutcome {
+                        call_id,
+                        allowed: false,
+                        ring0_verdict: Verdict::Allow,
+                        pdp_verdict: Verdict::Allow,
+                        final_verdict: Verdict::Allow,
+                        decision_status,
+                        dry_run_matched_rules: Vec::new(),
+                        approved_by: None,
+                        upstream_result: None,
+                        denial_reason: Some(write_result.summary),
+                        error_code: Some(err_code.to_owned()),
+                        sealed_handles_count: 0,
+                        canary_tripped: None,
+                        stage_id: None,
+                        earlier: None,
+                        reasons: matched_ids,
+                        watch_only: None,
+                        recorded,
+                        latency_ms,
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

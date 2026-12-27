@@ -8,12 +8,19 @@
 //! the offline safety floor using `cedar-policy-symcc = "0.10.0"` + `cvc5` strictly at
 //! policy-load time (never on the per-call hot path).
 
+pub mod amazon_ads;
 pub mod compiler;
 pub mod config;
 pub mod error;
 mod receipts;
 pub mod symcc;
 
+pub use amazon_ads::{
+    AmazonAdsAccountConfig, AmazonAdsAgentConfig, AmazonAdsConfig, AmazonAdsSecurityKeysConfig,
+    DEFAULT_ADS_CONTEXT_MAX_AGE_SECS, DEFAULT_ADS_OUTSIDE_CHECK_SECS, DEFAULT_ADS_STAGE_TTL_SECS,
+    MAX_ADS_CONTEXT_MAX_AGE_SECS, MAX_ADS_OUTSIDE_CHECK_SECS, MAX_ADS_STAGE_TTL_SECS,
+    MIN_ADS_OUTSIDE_CHECK_SECS,
+};
 pub use compiler::{
     CEDAR_AGENT_ENTITY_TYPE, CEDAR_INVOKE_ACTION, CEDAR_NAMESPACE, CEDAR_SCHEMA_SRC,
     CEDAR_TOOL_ENTITY_TYPE, CedarEvalContext, CedarEvalOutcome, CompiledPolicyBundle,

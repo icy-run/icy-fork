@@ -499,6 +499,31 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Amazon Ads guard: offline receipt verification, export, keys, and USB FIDO2 approval.
+    Ads {
+        /// Amazon Ads guard subcommand.
+        #[command(subcommand)]
+        command: AdsCommand,
+    },
+}
+
+/// Subcommands under `icy ads`.
+#[derive(Debug, Subcommand)]
+pub enum AdsCommand {
+    /// Verify an exported NDJSON spend-receipt packet offline against the agency Ed25519 key
+    /// and (when provided) enrolled operator FIDO2 P-256 public keys.
+    VerifyReceipts(crate::ads::cli::VerifyReceiptsArgs),
+    /// Export spend receipts from the local SQLite store as an NDJSON audit packet.
+    ExportReceipts(crate::ads::cli::ExportReceiptsArgs),
+    /// Print this gateway's Amazon Ads spend-receipt Ed25519 public key (`--pubkey-b64url` format).
+    PublicKey(crate::ads::cli::PublicKeyArgs),
+    /// Export enrolled FIDO2 approver public keys (`credential_id_b64url -> SEC1 P-256 hex`)
+    /// for offline verification with `icy ads verify-receipts --approver-keys`.
+    ExportApproverKeys(crate::ads::cli::ExportApproverKeysArgs),
+    /// Approve a staged Amazon Ads change using a USB FIDO2 security key (or print browser guidance).
+    Approve(crate::ads::usb::AdsApproveUsbArgs),
+    /// Inspect Amazon Ads changes made outside icy, last full check times, and watch seals.
+    OutsideChanges(crate::ads::cli::OutsideChangesArgs),
 }
 
 /// Ordinal head selector accepted by `icy ml status` and `icy auditd`.
@@ -1304,6 +1329,35 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
             }
             run_auditd_once(&db, head.into(), json).await
         }
+        Command::Ads { command } => execute_ads_command(command).await,
+    }
+}
+
+async fn execute_ads_command(command: AdsCommand) -> LocalResult<String> {
+    let fido2_verifier = icy_guard::fido2::HardwareFido2Verifier;
+    match command {
+        AdsCommand::VerifyReceipts(args) => {
+            crate::ads::cli::run_verify_receipts_async(&args, &fido2_verifier, None).await
+        }
+        AdsCommand::PublicKey(args) => crate::ads::cli::run_public_key(&args),
+        AdsCommand::ExportReceipts(args) => {
+            let store = SqliteStore::open_readonly(&args.db).await?;
+            let source = crate::ads::SqliteAdsExportSource::receipts_only(store.clone());
+            let out = crate::ads::cli::run_export_receipts(&args, &source).await;
+            store.close().await;
+            out
+        }
+        AdsCommand::ExportApproverKeys(args) => {
+            let key_dir = args.key_dir.clone().unwrap_or_else(default_icy_home_dir);
+            let store = SqliteStore::open_readonly(&args.db).await?;
+            let source =
+                crate::ads::open_cli_export_source_for_approver_keys(store.clone(), &key_dir)?;
+            let out = crate::ads::cli::run_export_approver_keys(&args, &source).await;
+            store.close().await;
+            out
+        }
+        AdsCommand::Approve(args) => crate::ads::usb::run_ads_approve_usb(args).await,
+        AdsCommand::OutsideChanges(args) => crate::ads::cli::run_outside_changes(&args).await,
     }
 }
 
@@ -1584,12 +1638,19 @@ pub async fn run_up(
     let freeze_latch = Arc::new(FreezeLatch::with_state_file(freeze_path)?);
     let audit_hmac_key = load_or_generate_audit_hmac_key(&home_dir)?;
 
-    let (store, mut receipts) = crate::receipts::start(
+    let spend_receipt_key = if bundle.config.amazon_ads.is_some() {
+        Some(crate::keys::SpendReceiptKeyPair::load_or_generate(&home_dir)?.0)
+    } else {
+        None
+    };
+
+    let (store, mut receipts) = crate::receipts::start_with_spend_key(
         store,
         &device_keypair,
         &freeze_latch,
         bundle.config.receipts.as_ref(),
         crate::receipt_record::ReceiptRecord::new(&home_dir, db_path)?,
+        spend_receipt_key.as_ref().map(|kp| kp.key_id()),
     )
     .await?;
 
@@ -1634,6 +1695,27 @@ pub async fn run_up(
         db_path.to_path_buf(),
         erasure_ledger_path(db_path),
     ];
+
+    if let Some(ads_cfg) = &bundle.config.amazon_ads {
+        options.protected_paths.push(ads_cfg.context_file.clone());
+        if let Some(sk) = &ads_cfg.security_keys {
+            options.protected_paths.push(sk.attestation_ca_file.clone());
+        }
+        let active_admin = generated_admin_token
+            .as_deref()
+            .or(admin_token.as_deref())
+            .map(str::to_owned);
+        options = options.with_ads_options(crate::ads::AdsGatewayOptions {
+            home_dir: Some(home_dir.clone()),
+            spend_receipt_key,
+            webauthn_origin: crate::ads::localhost_origin_from_listen_addr(&listen_addr),
+            admin_token: active_admin,
+            outside_copy_configured: bundle.config.receipts.is_some(),
+            spend_receipt_notify: Some(receipts.spend_receipt_notifier()),
+            outside_check_initial_delay: Some(Duration::from_secs(5)),
+            ..crate::ads::AdsGatewayOptions::default()
+        });
+    }
 
     let database = store.clone();
     let (gateway, mut runtime_handle) = Gateway::start(bundle, store, options).await?;

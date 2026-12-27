@@ -1,0 +1,35 @@
+[package]
+name = "icy-guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Amazon Ads MCP guardrail contracts, strict argument parser, two-tier Cedar policy evaluator, FIDO2 assertion verification, and offline spend-receipt verifier"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+cedar-policy.workspace = true
+cedar-policy-symcc.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+p256.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_jcs.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rand.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

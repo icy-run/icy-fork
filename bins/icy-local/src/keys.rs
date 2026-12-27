@@ -45,6 +45,17 @@ pub const ADMIN_TOKEN_FILENAME: &str = "admin.token";
 /// `erasure_log.subject_hmac`, and the out-of-band erasure ledger.
 pub const AUDIT_HMAC_KEY_FILENAME: &str = "audit-hmac.key";
 
+/// Default filename for the dedicated `0600` Ed25519 private key used exclusively to sign
+/// canonical RFC 8785 JCS Amazon Ads spend receipts.
+///
+/// Kept separate from [`DEVICE_KEY_FILENAME`] because spend receipts sign raw JCS JSON bytes
+/// without a domain prefix.
+pub const SPEND_RECEIPT_KEY_FILENAME: &str = "spend_receipt.key";
+
+/// Default filename for public Amazon Ads spend-receipt verifying-key metadata (`key_id` +
+/// `pubkey_b64url`, never holding private key bytes) stored beside [`SPEND_RECEIPT_KEY_FILENAME`].
+pub const SPEND_RECEIPT_META_FILENAME: &str = "spend_receipt.json";
+
 /// Keyed hash for the argument digests in audit rows that leave this device.
 ///
 /// A plain SHA-256 of arguments with a short hidden field can be guessed. This one can't be
@@ -441,6 +452,168 @@ impl DeviceKeyPair {
     }
 }
 
+/// Dedicated Ed25519 signing keypair for Amazon Ads spend receipts (`~/.icy/spend_receipt.key`).
+///
+/// Separate from [`DeviceKeyPair`] because spend receipts sign raw RFC 8785 JCS JSON without a
+/// domain prefix. `Debug` intentionally redacts private key material.
+#[derive(Clone)]
+pub struct SpendReceiptKeyPair {
+    signing_key: SigningKey,
+}
+
+impl fmt::Debug for SpendReceiptKeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpendReceiptKeyPair")
+            .field("key_id", &self.key_id())
+            .field("public_key_b64url", &self.public_key_b64url())
+            .field("signing_key", &"<REDACTED>")
+            .finish()
+    }
+}
+
+impl SpendReceiptKeyPair {
+    /// Generates a fresh Ed25519 spend-receipt keypair using the OS-backed CSPRNG.
+    #[must_use]
+    pub fn generate() -> Self {
+        let mut rng = rand::rng();
+        Self {
+            signing_key: SigningKey::generate(&mut rng),
+        }
+    }
+
+    /// Constructs a [`SpendReceiptKeyPair`] from an existing [`SigningKey`] (primarily for tests).
+    #[must_use]
+    pub fn from_signing_key(signing_key: SigningKey) -> Self {
+        Self { signing_key }
+    }
+
+    /// Returns a reference to the private [`SigningKey`].
+    #[must_use]
+    pub fn signing_key(&self) -> &SigningKey {
+        &self.signing_key
+    }
+
+    /// Returns the derived Ed25519 [`VerifyingKey`].
+    #[must_use]
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.signing_key.verifying_key()
+    }
+
+    /// Returns the 32-byte public verifying key encoded as base64url without padding, ready for
+    /// `icy ads verify-receipts --pubkey-b64url`.
+    #[must_use]
+    pub fn public_key_b64url(&self) -> String {
+        icy_guard::spend_receipt::encode_verifying_key_b64url(&self.verifying_key())
+    }
+
+    /// Returns the 64-character lowercase hex public verifying key.
+    #[must_use]
+    pub fn public_key_hex(&self) -> String {
+        encode_hex(self.verifying_key().as_bytes())
+    }
+
+    /// Returns the deterministic lowercase hex SHA-256 key identifier recorded in spend receipts.
+    #[must_use]
+    pub fn key_id(&self) -> String {
+        icy_guard::spend_receipt::spend_receipt_key_id(&self.verifying_key())
+    }
+
+    /// Persists the PKCS#8 PEM private key to `dir/spend_receipt.key` with strict `0600` POSIX
+    /// permissions (owner-only ACL on Windows), rejecting symlinks and atomically replacing any
+    /// pre-existing inode.
+    pub fn save_to_dir(&self, dir: &Path) -> LocalResult<PathBuf> {
+        create_private_dir(dir)?;
+        let key_path = dir.join(SPEND_RECEIPT_KEY_FILENAME);
+        let pem = self.signing_key.to_pkcs8_pem(LineEnding::LF).map_err(|e| {
+            LocalError::Key(format!("failed to encode spend receipt PKCS#8 PEM: {e}"))
+        })?;
+        write_secret_file_0600(&key_path, pem.as_bytes())?;
+
+        tracing::info!(
+            key_id = %self.key_id(),
+            key_path = %key_path.display(),
+            "saved Amazon Ads spend receipt Ed25519 key with 0600 permissions"
+        );
+        Ok(key_path)
+    }
+
+    /// Loads an existing [`SpendReceiptKeyPair`] from `dir/spend_receipt.key`, failing closed if
+    /// the file is missing, a symlink, overly permissive (`mode & 0o077 != 0`), swapped via
+    /// TOCTOU, or invalid PKCS#8 PEM.
+    pub fn load_from_dir(dir: &Path) -> LocalResult<Self> {
+        let key_path = dir.join(SPEND_RECEIPT_KEY_FILENAME);
+        let pem = read_secret_file_0600(&key_path)?;
+        let signing_key = SigningKey::from_pkcs8_pem(&pem).map_err(|e| {
+            LocalError::Key(format!("failed to parse spend receipt PKCS#8 PEM: {e}"))
+        })?;
+        Ok(Self { signing_key })
+    }
+
+    /// Loads `dir/spend_receipt.key` if present, or returns `Ok(None)` when absent.
+    ///
+    /// Still fails closed if a symlink or permissive file exists at `spend_receipt.key`.
+    pub fn load_optional_from_dir(dir: &Path) -> LocalResult<Option<Self>> {
+        let key_path = dir.join(SPEND_RECEIPT_KEY_FILENAME);
+        match fs::symlink_metadata(&key_path) {
+            Ok(_) => Self::load_from_dir(dir).map(Some),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(LocalError::Io(err)),
+        }
+    }
+
+    /// Loads `dir/spend_receipt.key` if present, or atomically generates and persists a fresh `0600`
+    /// key inside `dir` (`0700`) without ever overwriting a concurrently created key.
+    ///
+    /// Also ensures public verifying-key metadata (`spend_receipt.json`, containing ONLY `key_id`
+    /// and `pubkey_b64url`) is persisted alongside the key so read-only verification commands can
+    /// verify signatures without opening the private key.
+    ///
+    /// Returns `(keypair, created_new)`.
+    pub fn load_or_generate(dir: &Path) -> LocalResult<(Self, bool)> {
+        if let Some(kp) = Self::load_optional_from_dir(dir)? {
+            kp.ensure_public_metadata(dir)?;
+            return Ok((kp, false));
+        }
+        create_private_dir(dir)?;
+        let key_path = dir.join(SPEND_RECEIPT_KEY_FILENAME);
+        let kp = Self::generate();
+        let pem = kp.signing_key.to_pkcs8_pem(LineEnding::LF).map_err(|e| {
+            LocalError::Key(format!("failed to encode spend receipt PKCS#8 PEM: {e}"))
+        })?;
+
+        match create_secret_file_0600_exclusive(&key_path, pem.as_bytes())? {
+            true => {
+                kp.ensure_public_metadata(dir)?;
+                tracing::info!(
+                    key_id = %kp.key_id(),
+                    key_path = %key_path.display(),
+                    "created Amazon Ads spend receipt Ed25519 key with 0600 permissions"
+                );
+                Ok((kp, true))
+            }
+            false => {
+                let loaded = Self::load_from_dir(dir)?;
+                loaded.ensure_public_metadata(dir)?;
+                Ok((loaded, false))
+            }
+        }
+    }
+
+    fn ensure_public_metadata(&self, dir: &Path) -> LocalResult<()> {
+        let meta_path = dir.join(SPEND_RECEIPT_META_FILENAME);
+        if fs::symlink_metadata(&meta_path).is_ok() {
+            return Ok(());
+        }
+        let body = serde_json::json!({
+            "key_id": self.key_id(),
+            "pubkey_b64url": self.public_key_b64url(),
+        });
+        let raw = serde_json::to_string_pretty(&body)?;
+        let _ = create_secret_file_0600_exclusive(&meta_path, raw.as_bytes())?;
+        Ok(())
+    }
+}
+
 /// Builds the browser device-pairing URL for `icy login`.
 ///
 /// Contains ONLY public device metadata (`device_id`, public key hex, SHA-256 fingerprint) —
@@ -810,5 +983,108 @@ mod tests {
         assert!(url.contains(&kp.public_key_hex()));
         assert!(url.contains(&kp.fingerprint_sha256()));
         assert!(!url.contains("PRIVATE"));
+    }
+
+    #[test]
+    fn spend_receipt_key_generates_with_0600_and_is_distinct_from_device_key() {
+        let dir = tempdir().expect("tempdir");
+        let (device_kp, _) =
+            DeviceKeyPair::load_or_generate(dir.path(), Some("dev-1")).expect("device key");
+        assert!(
+            SpendReceiptKeyPair::load_optional_from_dir(dir.path())
+                .expect("optional load")
+                .is_none()
+        );
+
+        let (spend_kp, created) =
+            SpendReceiptKeyPair::load_or_generate(dir.path()).expect("create spend key");
+        assert!(created);
+        assert_ne!(
+            spend_kp.verifying_key().as_bytes(),
+            device_kp.verifying_key().as_bytes(),
+            "spend receipt key must be separate from device key"
+        );
+
+        let key_path = dir.path().join(SPEND_RECEIPT_KEY_FILENAME);
+        assert!(key_path.is_file());
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&key_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "spend_receipt.key must have strict 0600 permissions"
+            );
+        }
+
+        let dbg = format!("{spend_kp:?}");
+        assert!(dbg.contains("<REDACTED>"));
+        assert!(!dbg.contains("BEGIN PRIVATE KEY"));
+
+        let (reloaded, created_again) =
+            SpendReceiptKeyPair::load_or_generate(dir.path()).expect("reload spend key");
+        assert!(!created_again);
+        assert_eq!(reloaded.public_key_b64url(), spend_kp.public_key_b64url());
+        assert_eq!(reloaded.key_id(), spend_kp.key_id());
+
+        let decoded =
+            icy_guard::spend_receipt::decode_verifying_key_b64url(&reloaded.public_key_b64url())
+                .expect("decode b64url verifying key");
+        assert_eq!(decoded.as_bytes(), reloaded.verifying_key().as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spend_receipt_key_refuses_permissive_file_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("tempdir");
+        let kp = SpendReceiptKeyPair::generate();
+        let key_path = kp.save_to_dir(dir.path()).expect("save spend key");
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+        let err = SpendReceiptKeyPair::load_from_dir(dir.path())
+            .expect_err("0644 spend_receipt.key must be rejected fail-closed");
+        assert!(err.to_string().contains("0600"));
+
+        let opt_err = SpendReceiptKeyPair::load_optional_from_dir(dir.path())
+            .expect_err("0644 spend_receipt.key must fail closed in optional load too");
+        assert!(opt_err.to_string().contains("0600"));
+
+        // Atomic save replaces pre-existing 0644 inode with a fresh 0600 inode.
+        let old_ino = fs::symlink_metadata(&key_path).expect("old stat").ino();
+        kp.save_to_dir(dir.path()).expect("atomic replace");
+        let new_stat = fs::symlink_metadata(&key_path).expect("new stat");
+        assert_ne!(new_stat.ino(), old_ino);
+        assert_eq!(new_stat.permissions().mode() & 0o777, 0o600);
+
+        // Symlink at spend_receipt.key is refused for load, save, and load_or_generate.
+        let sym_dir = tempdir().expect("sym tempdir");
+        let target = sym_dir.path().join("target.key");
+        fs::write(&target, "placeholder").expect("write target");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("chmod");
+        symlink(&target, sym_dir.path().join(SPEND_RECEIPT_KEY_FILENAME)).expect("symlink");
+
+        assert!(
+            kp.save_to_dir(sym_dir.path())
+                .expect_err("save refuses symlink")
+                .to_string()
+                .contains("symlink")
+        );
+        assert!(
+            SpendReceiptKeyPair::load_from_dir(sym_dir.path())
+                .expect_err("load refuses symlink")
+                .to_string()
+                .contains("symlink")
+        );
+        assert!(
+            SpendReceiptKeyPair::load_or_generate(sym_dir.path())
+                .expect_err("load_or_generate refuses symlink")
+                .to_string()
+                .contains("symlink")
+        );
     }
 }
