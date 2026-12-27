@@ -125,27 +125,26 @@ pub fn reconcile_amazon_ads_config(
         candidate_ca_sha256,
     )?;
 
-    let (effective_config, must_refuse_increases) = match serde_json::from_value::<AmazonAdsConfig>(
-        value_res.effective_value,
-    ) {
-        Ok(cfg) => (cfg, value_res.has_unclampable_unknown),
-        Err(err) => {
-            // Fail closed if a newly introduced required field in `AmazonAdsConfig` was absent
-            // in an older baseline and prevented clamped deserialization: refuse increases
-            // until the new config is explicitly accepted.
-            tracing::warn!(
-                error = %err,
-                "clamped [amazon_ads] baseline could not deserialize into current struct; refusing increases until accepted"
-            );
-            (candidate.clone(), true)
-        }
-    };
+    let (effective_config, must_refuse_increases, force_disable_enrolments) =
+        match serde_json::from_value::<AmazonAdsConfig>(value_res.effective_value) {
+            Ok(cfg) => (cfg, value_res.has_unclampable_unknown, false),
+            Err(err) => {
+                // Fail closed if a newly introduced required field in `AmazonAdsConfig` was absent
+                // in an older baseline and prevented clamped deserialization: refuse increases and
+                // block new key enrolments until the new config is explicitly accepted.
+                tracing::warn!(
+                    error = %err,
+                    "clamped [amazon_ads] baseline could not deserialize into current struct; refusing increases and enrolments until accepted"
+                );
+                (candidate.clone(), true, true)
+            }
+        };
 
     Ok(ConfigReconcileOutcome {
         effective_config,
         loosening_diffs: value_res.loosening_diffs,
         tightened_paths: value_res.tightened_paths,
-        disable_new_enrolments: value_res.disable_new_enrolments,
+        disable_new_enrolments: value_res.disable_new_enrolments || force_disable_enrolments,
         must_refuse_increases,
     })
 }
@@ -426,8 +425,9 @@ fn reconcile_single_account(
         }
     }
 
-    // Keep effective min_daily_budget_cents <= effective max_daily_budget_cents if tightening
-    // max_daily_budget_cents or raising min_daily_budget_cents would otherwise invert them.
+    // Keep effective [min_daily_budget_cents, max_daily_budget_cents] valid and strictly inside
+    // the sealed [base_min, base_max] interval: NEVER lower eff_min below base_min or raise
+    // eff_max above base_max.
     if let (Some(eff_min), Some(eff_max)) = (
         effective
             .get("min_daily_budget_cents")
@@ -440,10 +440,26 @@ fn reconcile_single_account(
             .get("min_daily_budget_cents")
             .and_then(Value::as_i64)
     {
-        effective.insert(
-            "min_daily_budget_cents".to_owned(),
-            Value::from(base_min.min(eff_max)),
-        );
+        if eff_max < base_min {
+            let clamped_min = eff_min.max(base_min);
+            let clamped_max = base_obj
+                .get("max_daily_budget_cents")
+                .and_then(Value::as_i64)
+                .map_or(clamped_min, |base_max| clamped_min.min(base_max));
+            effective.insert(
+                "min_daily_budget_cents".to_owned(),
+                Value::from(clamped_max),
+            );
+            effective.insert(
+                "max_daily_budget_cents".to_owned(),
+                Value::from(clamped_max),
+            );
+        } else {
+            effective.insert(
+                "min_daily_budget_cents".to_owned(),
+                Value::from(eff_max.max(base_min)),
+            );
+        }
     }
 
     effective
@@ -598,10 +614,9 @@ fn reconcile_security_keys(
                 }
             }
 
-            // Detect in-place edits to the attestation CA PEM file even when its path stayed identical.
-            if let Some(expected_ca_hash) = baseline_ca_sha256
-                && candidate_ca_sha256 != Some(expected_ca_hash)
-            {
+            // Detect in-place edits or presence changes to the attestation CA PEM file even when
+            // its path stayed identical.
+            if baseline_ca_sha256 != candidate_ca_sha256 {
                 diffs.push(ConfigLooseningDiff {
                     path: "security_keys.attestation_ca_file".to_owned(),
                     detail: "attestation_ca_file contents changed since last acceptance; blocking new enrolments until accepted"
@@ -1190,6 +1205,70 @@ mod tests {
         assert_eq!(
             res_tight.effective_value["accounts"]["acme"]["max_account_bid_increases_24h"],
             10
+        );
+    }
+
+    #[test]
+    fn review_lowering_max_below_baseline_min_cannot_lower_effective_min_and_none_to_some_ca_hash_blocks_enrolment() {
+        let mut base = sample_config();
+        base.accounts.get_mut("acme").unwrap().min_daily_budget_cents = 2_000;
+        base.accounts.get_mut("acme").unwrap().max_daily_budget_cents = 5_000;
+        let (base_jcs, _) = canonical_config_snapshot(&base).unwrap();
+
+        // Attacker edits icy.toml to set BOTH min and max to 100 cents ($1.00 < sealed $20.00 min).
+        let mut cand = base.clone();
+        cand.accounts.get_mut("acme").unwrap().min_daily_budget_cents = 100;
+        cand.accounts.get_mut("acme").unwrap().max_daily_budget_cents = 100;
+
+        let out = reconcile_amazon_ads_config(&base_jcs, &cand, Some("ca-1"), Some("ca-1"))
+            .expect("reconcile");
+        assert!(out.is_looser());
+        let eff = &out.effective_config.accounts["acme"];
+        assert!(
+            eff.min_daily_budget_cents >= 2_000,
+            "effective min_daily_budget_cents must NEVER drop below sealed baseline 2000, got {}",
+            eff.min_daily_budget_cents
+        );
+        assert!(
+            eff.min_daily_budget_cents <= eff.max_daily_budget_cents
+                && eff.max_daily_budget_cents <= 5_000,
+            "effective [min, max] must stay within sealed [2000, 5000], got [{}, {}]",
+            eff.min_daily_budget_cents,
+            eff.max_daily_budget_cents
+        );
+
+        // Also check the inverse case: cand sets min=6000, max=7000 (both above sealed max 5000).
+        let mut cand_high = base.clone();
+        cand_high
+            .accounts
+            .get_mut("acme")
+            .unwrap()
+            .min_daily_budget_cents = 6_000;
+        cand_high
+            .accounts
+            .get_mut("acme")
+            .unwrap()
+            .max_daily_budget_cents = 7_000;
+        let out_high =
+            reconcile_amazon_ads_config(&base_jcs, &cand_high, Some("ca-1"), Some("ca-1"))
+                .expect("reconcile high");
+        assert!(out_high.is_looser());
+        let eff_h = &out_high.effective_config.accounts["acme"];
+        assert!(
+            eff_h.min_daily_budget_cents >= 2_000
+                && eff_h.min_daily_budget_cents <= eff_h.max_daily_budget_cents
+                && eff_h.max_daily_budget_cents <= 5_000,
+            "effective [min, max] must stay within sealed [2000, 5000], got [{}, {}]",
+            eff_h.min_daily_budget_cents,
+            eff_h.max_daily_budget_cents
+        );
+
+        // CA hash transitioning None -> Some must also be flagged and disable new enrolments.
+        let out_ca = reconcile_amazon_ads_config(&base_jcs, &base, None, Some("ca-new"))
+            .expect("reconcile ca none->some");
+        assert!(
+            out_ca.is_looser() && out_ca.disable_new_enrolments,
+            "None -> Some attestation_ca_sha256 must disable new enrolments"
         );
     }
 }
