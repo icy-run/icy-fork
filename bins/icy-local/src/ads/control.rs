@@ -438,7 +438,9 @@ impl PolicyTierVerifier for SymccPolicyTierVerifier {
         tier: PolicyTier,
         candidate_src: &str,
     ) -> Result<String, PolicyError> {
-        self.inner.verify_candidate_policy(tier, candidate_src).await
+        self.inner
+            .verify_candidate_policy(tier, candidate_src)
+            .await
     }
 }
 

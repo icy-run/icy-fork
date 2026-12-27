@@ -23,8 +23,10 @@ allowed_upstreams = ["amazon_ads_acme"]
 agent = "ppc-bot"
 tools = [
   "amazon_ads_acme__campaign_management-query_campaign",
+  "amazon_ads_acme__campaign_management-query_ad_group",
   "amazon_ads_acme__campaign_management-query_target",
   "amazon_ads_acme__query_campaign",
+  "amazon_ads_acme__query_ad_group",
   "amazon_ads_acme__query_target",
 ]
 verdict = "allow"
@@ -33,6 +35,7 @@ verdict = "allow"
 context_file = "/var/lib/icy/ads-context.json"
 context_max_age_secs = 3600
 stage_ttl_secs = 86400
+outside_check_secs = 1800
 
 [amazon_ads.accounts.acme]
 upstream = "amazon_ads_acme"
@@ -45,6 +48,9 @@ allowed_portfolio_ids = ["port-core"]
 min_daily_budget_cents = 100
 max_daily_budget_cents = 50000
 max_cpc_cents = 300
+# Required before any budget or bid increase is allowed (decreases still work when omitted).
+max_account_budget_increase_24h_cents = 50000
+max_account_bid_increases_24h = 20
 
 [amazon_ads.agents.ppc-bot]
 group = "ppc_optimizer"
@@ -55,3 +61,10 @@ pinned_profile_id = "1234567890"
 [amazon_ads.security_keys]
 allowed_aaguids = ["2fc0579f-8113-47ea-b116-bb5a8db9202a"]
 attestation_ca_file = "/etc/icy/fido2-attestation-ca.pem"
+
+# Optional: copy each profile's newest spend-receipt sequence number and hash to a private GitHub
+# repository so cut-off logs show in `icy audit verify` and `icy ads verify-receipts --check-copy`.
+# [receipts]
+# github_repo = "your-org/private-icy-receipts"
+# token_env = "ICY_RECEIPTS_GITHUB_TOKEN"
+# interval_secs = 300

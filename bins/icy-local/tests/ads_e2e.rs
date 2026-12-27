@@ -50,9 +50,7 @@ use icy_guard::{
     StageSeenValues, StageStatus, canonical_jcs_sha256, compute_stage_challenge_sha256,
     compute_unfreeze_signing_digest, sha256_32,
 };
-use icy_local::ads::changes::{
-    GovernanceProposalPayload, compute_proposal_jcs_and_hash,
-};
+use icy_local::ads::changes::{GovernanceProposalPayload, compute_proposal_jcs_and_hash};
 use icy_local::ads::cli::{
     OutsideChangesArgs, VerifyReceiptsArgs, run_outside_changes, verify_receipts_report,
     verify_receipts_with_copy_heads,
@@ -2593,6 +2591,12 @@ fn e2e_example_amazon_ads_config_and_context_parse_cleanly() {
     let cfg = icy_config::parse_config(example_toml).expect("examples/amazon-ads/icy.toml parses");
     let ads = cfg.amazon_ads.expect("amazon_ads present in example");
     assert!(ads.is_guarded_upstream("amazon_ads_acme"));
+    assert_eq!(ads.outside_check_secs, 1800);
+    assert_eq!(
+        ads.accounts["acme"].max_account_budget_increase_24h_cents,
+        Some(50_000)
+    );
+    assert_eq!(ads.accounts["acme"].max_account_bid_increases_24h, 20);
     assert!(ads.security_keys.is_some());
 
     let example_ctx = include_str!("../../../examples/amazon-ads/ads-context.json");
@@ -2605,6 +2609,7 @@ fn e2e_example_amazon_ads_config_and_context_parse_cleanly() {
 // Round-2 end-to-end tests covering Items A through H (incl. restarts & two processes)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn start_gateway_server_with_extras(
     toml_str: &str,
     home_dir: &std::path::Path,
@@ -3017,12 +3022,8 @@ async fn e2e_item_b_and_d_two_processes_24h_limit_and_seen_value_drift_across_re
 
     // 1. Item B: Omitting max_account_budget_increase_24h_cents refuses increases naming the setting
     //    while still permitting decreases.
-    let toml_no_cap = build_ads_toml(
-        &amazon.mcp_url,
-        context_path.to_str().unwrap(),
-        86_400,
-    )
-    .replace("max_account_budget_increase_24h_cents = 500000\n", "");
+    let toml_no_cap = build_ads_toml(&amazon.mcp_url, context_path.to_str().unwrap(), 86_400)
+        .replace("max_account_budget_increase_24h_cents = 500000\n", "");
     let (addr0, _gw0, tx0, task0) = start_gateway_server(
         &toml_no_cap,
         &home_dir,
@@ -3110,15 +3111,11 @@ async fn e2e_item_b_and_d_two_processes_24h_limit_and_seen_value_drift_across_re
     // 2. Item B (two separate Gateway instances sharing ONE SQLite icy.db file):
     //    Account cap = 1500 cents ($15). Fire concurrent +$10 increases to BOTH processes at once ->
     //    at most ONE succeeds across both processes combined!
-    let toml_capped = build_ads_toml(
-        &amazon.mcp_url,
-        context_path.to_str().unwrap(),
-        86_400,
-    )
-    .replace(
-        "max_account_budget_increase_24h_cents = 500000",
-        "max_account_budget_increase_24h_cents = 1500",
-    );
+    let toml_capped = build_ads_toml(&amazon.mcp_url, context_path.to_str().unwrap(), 86_400)
+        .replace(
+            "max_account_budget_increase_24h_cents = 500000",
+            "max_account_budget_increase_24h_cents = 1500",
+        );
     let writes_before_race = amazon.state.write_call_count();
     amazon.state.set_write_delay(Duration::from_millis(80));
     let (addr_p1, gw_p1, tx_p1, task_p1) = start_gateway_server(
@@ -3517,10 +3514,8 @@ async fn e2e_item_c_and_g_outside_watch_slack_alerts_and_github_spend_copy_verif
         .await
         .unwrap();
     assert_eq!(rows.len(), 2);
-    let receipts: Vec<SignedSpendReceipt> = rows
-        .iter()
-        .map(|r| receipt_from_row(r).unwrap())
-        .collect();
+    let receipts: Vec<SignedSpendReceipt> =
+        rows.iter().map(|r| receipt_from_row(r).unwrap()).collect();
     let full_packet = tmp.path().join("full.jsonl");
     let cut_packet = tmp.path().join("cut.jsonl");
     std::fs::write(&full_packet, format_receipts_ndjson(&receipts).unwrap()).unwrap();
@@ -3538,13 +3533,9 @@ async fn e2e_item_c_and_g_outside_watch_slack_alerts_and_github_spend_copy_verif
         config: config_path.clone(),
     };
     let full_rep = verify_receipts_report(&full_args, &verifier).unwrap();
-    let ok_msg = verify_receipts_with_copy_heads(
-        &full_args,
-        &full_rep,
-        &spend_kp.key_id(),
-        &fetched_heads,
-    )
-    .expect("complete packet passes --check-copy");
+    let ok_msg =
+        verify_receipts_with_copy_heads(&full_args, &full_rep, &spend_kp.key_id(), &fetched_heads)
+            .expect("complete packet passes --check-copy");
     assert!(ok_msg.contains("Outside copy verified:"));
 
     let cut_args = VerifyReceiptsArgs {
@@ -3557,13 +3548,9 @@ async fn e2e_item_c_and_g_outside_watch_slack_alerts_and_github_spend_copy_verif
         config: config_path.clone(),
     };
     let cut_rep = verify_receipts_report(&cut_args, &verifier).unwrap();
-    let cut_err = verify_receipts_with_copy_heads(
-        &cut_args,
-        &cut_rep,
-        &spend_kp.key_id(),
-        &fetched_heads,
-    )
-    .expect_err("cut-off packet must fail --check-copy");
+    let cut_err =
+        verify_receipts_with_copy_heads(&cut_args, &cut_rep, &spend_kp.key_id(), &fetched_heads)
+            .expect_err("cut-off packet must fail --check-copy");
     assert!(matches!(cut_err, LocalError::Exit { code: 1, .. }));
 
     // `verify_log_with_spend_copy` (`icy audit verify`) passes with the matching outside copy.
@@ -3578,7 +3565,8 @@ async fn e2e_item_c_and_g_outside_watch_slack_alerts_and_github_spend_copy_verif
     .await
     .expect("audit verify with spend copy");
     assert!(
-        audit_out.contains("Spend receipts outside copy") && audit_out.contains("reaches receipt 2 of 2"),
+        audit_out.contains("Spend receipts outside copy")
+            && audit_out.contains("reaches receipt 2 of 2"),
         "expected spend receipt summary in audit output: {audit_out}"
     );
 
@@ -3669,16 +3657,23 @@ async fn e2e_item_f_and_h_two_people_timelock_slack_alert_sealed_config_restart_
             format!("evil.example:{port1}"),
             format!("localhost:{wrong_port}"),
         ] {
-            let req = format!("GET {path} HTTP/1.1\r\nHost: {bad_host}\r\nConnection: close\r\n\r\n");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: {bad_host}\r\nConnection: close\r\n\r\n");
             let (status, raw) = raw_http_request(addr1, &req).await;
-            assert_eq!(status, 403, "expected 403 for {path} Host={bad_host}: {raw}");
+            assert_eq!(
+                status, 403,
+                "expected 403 for {path} Host={bad_host}: {raw}"
+            );
             assert!(raw.contains("ICY_ADS_FORBIDDEN_HOST"), "raw={raw}");
         }
         let ok_req = format!(
             "GET {path} HTTP/1.1\r\nHost: localhost:{port1}\r\nAuthorization: Bearer {ADMIN_TOKEN}\r\nConnection: close\r\n\r\n"
         );
         let (status, raw) = raw_http_request(addr1, &ok_req).await;
-        assert_eq!(status, 200, "expected 200 for {path} on localhost:{port1}: {raw}");
+        assert_eq!(
+            status, 200,
+            "expected 200 for {path} on localhost:{port1}: {raw}"
+        );
     }
 
     // --- Item F (1 person enrolled -> 24h wait + real Slack alert + persists across restart) ---
@@ -3841,7 +3836,10 @@ async fn e2e_item_f_and_h_two_people_timelock_slack_alert_sealed_config_restart_
     let _ = task1.await;
 
     let looser_toml = base_toml
-        .replace("stage_ttl_secs = 86400", "stage_ttl_secs = 86400\noutside_check_secs = 7200")
+        .replace(
+            "stage_ttl_secs = 86400",
+            "stage_ttl_secs = 86400\noutside_check_secs = 7200",
+        )
         .replace(
             "max_daily_budget_cents = 50000",
             "max_daily_budget_cents = 90000",
@@ -3875,7 +3873,10 @@ async fn e2e_item_f_and_h_two_people_timelock_slack_alert_sealed_config_restart_
             .iter()
             .any(|c| c["change_id"] == json!(wait_change_id) && c["status"] == json!("PENDING"))
     );
-    assert_eq!(overview["config_baseline"]["health"], json!("clamped_looser"));
+    assert_eq!(
+        overview["config_baseline"]["health"],
+        json!("clamped_looser")
+    );
     let cancel_resp = http
         .post(format!(
             "http://{addr2}/v1/ads/changes/{wait_change_id}/cancel"
@@ -3904,7 +3905,8 @@ async fn e2e_item_f_and_h_two_people_timelock_slack_alert_sealed_config_restart_
 
     // 3. Add Bob as a second person and accept the loosened icy.toml with TWO different people!
     let bob = SoftwareHardwareKey::new("bob", "cred-gov-bob", 0xF2);
-    bob.seed_in_db(gw2.store(), gw2.ads_service().unwrap()).await;
+    bob.seed_in_db(gw2.store(), gw2.ads_service().unwrap())
+        .await;
 
     let cand_sha = overview["config_baseline"]["candidate_snapshot_sha256"]
         .as_str()

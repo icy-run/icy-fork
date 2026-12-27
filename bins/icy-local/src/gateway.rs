@@ -1485,8 +1485,9 @@ impl Gateway {
                         discord: discord.clone(),
                     });
                     if ads_opts.alert_sink.is_none() {
-                        ads_opts.alert_sink = Some(Arc::clone(&channels)
-                            as Arc<dyn crate::ads::changes::AdsAlertSink>);
+                        ads_opts.alert_sink = Some(
+                            Arc::clone(&channels) as Arc<dyn crate::ads::changes::AdsAlertSink>
+                        );
                     }
                     if ads_opts.watch_alert_sink.is_none() {
                         ads_opts.watch_alert_sink =
