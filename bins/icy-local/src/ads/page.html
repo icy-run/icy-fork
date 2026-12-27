@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>icy Amazon Ads Guard — Approvals &amp; Security Keys</title>
+<style nonce="__ICY_CSP_NONCE__">
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --card: #ffffff;
+    --text: #14181f;
+    --muted: #5a6472;
+    --border: #d8dee6;
+    --accent: #0f5cc0;
+    --danger: #b42318;
+    --ok: #067647;
+    --warn-bg: #fff7e6;
+    --warn-border: #e6a700;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1318;
+      --card: #181e26;
+      --text: #e9edf2;
+      --muted: #98a2b3;
+      --border: #2c3542;
+      --accent: #5aa2ff;
+      --danger: #f97066;
+      --ok: #32d583;
+      --warn-bg: #2c2310;
+      --warn-border: #c48f00;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  main { max-width: 980px; margin: 0 auto; }
+  h1 { margin: 0 0 6px; font-size: 1.5rem; }
+  h2 { margin: 0 0 12px; font-size: 1.15rem; }
+  .subtitle { margin: 0 0 20px; color: var(--muted); font-size: 0.92rem; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 18px;
+    margin-bottom: 18px;
+  }
+  .warn {
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin-bottom: 16px;
+  }
+  .hidden { display: none; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 220px; }
+  label { font-size: 0.82rem; font-weight: 600; color: var(--muted); }
+  input {
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+  }
+  button {
+    padding: 8px 14px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--card);
+    color: var(--text);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+  button.danger { background: var(--danger); border-color: var(--danger); color: #ffffff; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; word-break: break-all; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .status-ok { color: var(--ok); font-weight: 600; }
+  .status-err { color: var(--danger); font-weight: 600; }
+  .muted { color: var(--muted); font-size: 0.88rem; }
+  #log {
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>icy Amazon Ads Guard</h1>
+  <p class="subtitle">Local hardware security-key approvals and FIDO2 enrolment (RP ID: <code>localhost</code>).</p>
+
+  <div id="host-warning" class="warn hidden"></div>
+
+  <section class="card">
+    <h2>Operator Session</h2>
+    <div class="row">
+      <div class="field">
+        <label for="admin-token">Admin Password (kept in memory only)</label>
+        <input id="admin-token" type="password" autocomplete="off" spellcheck="false" placeholder="Bearer token from ~/.icy/admin.token">
+      </div>
+      <div class="field">
+        <label for="approver-id">Your Approver ID</label>
+        <input id="approver-id" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. alice">
+      </div>
+      <div>
+        <button id="btn-refresh" class="primary" type="button">Refresh Waiting Items &amp; Keys</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Waiting Staged Changes</h2>
+    <p id="stages-empty" class="muted">Enter the admin password and click Refresh to load waiting items.</p>
+    <div id="stages-container"></div>
+  </section>
+
+  <section class="card">
+    <h2>Hardware Security Keys</h2>
+    <div class="row">
+      <div class="field">
+        <label for="new-approver-id">Approver ID to Enrol</label>
+        <input id="new-approver-id" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. alice">
+      </div>
+      <div>
+        <button id="btn-enroll" class="primary" type="button">Enrol Security Key</button>
+      </div>
+    </div>
+    <p id="enroll-hint" class="muted">The first security key uses the admin password. Adding or revoking any key afterward requires touching an already-enrolled security key.</p>
+    <div id="keys-container"></div>
+  </section>
+
+  <section class="card">
+    <h2>Activity</h2>
+    <pre id="log" class="mono">Ready.</pre>
+  </section>
+</main>
+
+<script nonce="__ICY_CSP_NONCE__">
+(function () {
+  "use strict";
+
+  var hostWarning = document.getElementById("host-warning");
+  var adminTokenInput = document.getElementById("admin-token");
+  var approverIdInput = document.getElementById("approver-id");
+  var newApproverInput = document.getElementById("new-approver-id");
+  var refreshBtn = document.getElementById("btn-refresh");
+  var enrollBtn = document.getElementById("btn-enroll");
+  var stagesEmpty = document.getElementById("stages-empty");
+  var stagesContainer = document.getElementById("stages-container");
+  var keysContainer = document.getElementById("keys-container");
+  var logEl = document.getElementById("log");
+
+  var activeKeyCount = 0;
+
+  if (window.location.hostname !== "localhost") {
+    hostWarning.classList.remove("hidden");
+    var portPart = window.location.port ? ":" + window.location.port : "";
+    hostWarning.textContent =
+      "WebAuthn requires host 'localhost', not '" +
+      window.location.hostname +
+      "'. Open http://localhost" +
+      portPart +
+      window.location.pathname +
+      " instead.";
+  }
+
+  function logLine(msg) {
+    var ts = new Date().toISOString();
+    var line = "[" + ts + "] " + String(msg);
+    logEl.textContent = logEl.textContent ? logEl.textContent + "\n" + line : line;
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function b64urlToBytes(str) {
+    var padded = str.replace(/-/g, "+").replace(/_/g, "/");
+    while (padded.length % 4 !== 0) {
+      padded += "=";
+    }
+    var bin = atob(padded);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function bytesToB64url(buf) {
+    var bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    var bin = "";
+    for (var i = 0; i < bytes.length; i += 1) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  function adminHeaders(extra) {
+    var headers = Object.assign({ "Accept": "application/json" }, extra || {});
+    var token = adminTokenInput.value.trim();
+    if (token) {
+      headers["Authorization"] = "Bearer " + token;
+    }
+    return headers;
+  }
+
+  async function apiJson(method, path, body) {
+    var opts = {
+      method: method,
+      credentials: "same-origin",
+      headers: adminHeaders(body !== undefined ? { "Content-Type": "application/json" } : null)
+    };
+    if (body !== undefined) {
+      opts.body = JSON.stringify(body);
+    }
+    var resp = await fetch(path, opts);
+    var text = await resp.text();
+    var data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (_e) {
+        data = { message: text };
+      }
+    }
+    if (!resp.ok) {
+      var detail =
+        (data && (data.error || data.message)) ||
+        ("HTTP " + resp.status + " " + resp.statusText);
+      throw new Error(detail);
+    }
+    return data;
+  }
+
+  function requireWebAuthn() {
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      throw new Error("WebAuthn is not available in this browser context. Use http://localhost:<port>.");
+    }
+  }
+
+  function requireApproverId() {
+    var id = approverIdInput.value.trim();
+    if (!id) {
+      throw new Error("Enter your Approver ID first.");
+    }
+    return id;
+  }
+
+  async function getHardwareAssertionProof(purpose, subject, approverId) {
+    requireWebAuthn();
+    var issued = await apiJson("POST", "/v1/ads/nonces", {
+      purpose: purpose,
+      subject: subject,
+      approver_id: approverId
+    });
+    var pk = issued.publicKey || issued.public_key;
+    if (!pk || !pk.challenge) {
+      throw new Error("Server returned invalid assertion challenge.");
+    }
+    var allowCredentials = (pk.allowCredentials || []).map(function (item) {
+      var entry = {
+        type: item.type || "public-key",
+        id: b64urlToBytes(item.id)
+      };
+      if (Array.isArray(item.transports) && item.transports.length > 0) {
+        entry.transports = item.transports;
+      }
+      return entry;
+    });
+    var publicKeyOptions = {
+      challenge: b64urlToBytes(pk.challenge),
+      rpId: pk.rpId,
+      timeout: pk.timeout || 120000,
+      userVerification: pk.userVerification || "required",
+      allowCredentials: allowCredentials
+    };
+    if (Array.isArray(pk.hints) && pk.hints.length > 0) {
+      publicKeyOptions.hints = pk.hints;
+    }
+
+    logLine("Touch your hardware security key for " + purpose + " (" + subject + ")...");
+    var cred = await navigator.credentials.get({ publicKey: publicKeyOptions });
+    if (!cred || !cred.response) {
+      throw new Error("Authenticator returned no assertion.");
+    }
+
+    return {
+      method: "webauthn",
+      credential_id_b64url: bytesToB64url(cred.rawId),
+      authenticator_data_b64url: bytesToB64url(cred.response.authenticatorData),
+      client_data_json_b64url: bytesToB64url(cred.response.clientDataJSON),
+      signature_b64url: bytesToB64url(cred.response.signature),
+      nonce_b64url: issued.nonce_b64url
+    };
+  }
+
+  function textCell(text, className) {
+    var td = document.createElement("td");
+    if (className) {
+      td.className = className;
+    }
+    td.textContent = text;
+    return td;
+  }
+
+  function summarizeArgs(canonicalArgsJson) {
+    try {
+      var parsed = JSON.parse(canonicalArgsJson);
+      var body = parsed && parsed.body ? parsed.body : parsed;
+      if (body && Array.isArray(body.campaigns) && body.campaigns.length === 1) {
+        var c = body.campaigns[0];
+        var budget =
+          c && c.budgets && c.budgets[0] &&
+          c.budgets[0].budgetValue &&
+          c.budgets[0].budgetValue.monetaryBudgetValue &&
+          c.budgets[0].budgetValue.monetaryBudgetValue.monetaryBudget &&
+          c.budgets[0].budgetValue.monetaryBudgetValue.monetaryBudget.value;
+        return "campaign=" + String(c.campaignId || "?") + " daily_budget=" + String(budget);
+      }
+      if (body && Array.isArray(body.targets) && body.targets.length === 1) {
+        var t = body.targets[0];
+        var bid = t && t.bid ? t.bid.bid : undefined;
+        return "target=" + String(t.targetId || "?") + " bid=" + String(bid);
+      }
+    } catch (_e) {
+      // Fall back to raw canonical JSON text below.
+    }
+    return String(canonicalArgsJson || "");
+  }
+
+  function renderStages(stages) {
+    clearNode(stagesContainer);
+    var pending = (stages || []).filter(function (s) {
+      return s.status === "PENDING";
+    });
+    if (pending.length === 0) {
+      stagesEmpty.classList.remove("hidden");
+      stagesEmpty.textContent = "No waiting staged changes.";
+      return;
+    }
+    stagesEmpty.classList.add("hidden");
+
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    ["Stage ID", "Agent / Account", "Tool & Change", "Expires (UTC)", "Actions"].forEach(function (h) {
+      var th = document.createElement("th");
+      th.textContent = h;
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    var tbody = document.createElement("tbody");
+    pending.forEach(function (item) {
+      var tr = document.createElement("tr");
+      tr.appendChild(textCell(String(item.stage_id || ""), "mono"));
+      tr.appendChild(
+        textCell(
+          String(item.principal_id || "") +
+            " / " +
+            String(item.sealed_handle_id || "") +
+            " (profile " +
+            String(item.pinned_profile_id || "") +
+            ")"
+        )
+      );
+
+      var changeTd = document.createElement("td");
+      var toolDiv = document.createElement("div");
+      toolDiv.textContent = String(item.tool_name || "");
+      var argsDiv = document.createElement("div");
+      argsDiv.className = "mono muted";
+      argsDiv.textContent = summarizeArgs(item.canonical_args_json);
+      var chalDiv = document.createElement("div");
+      chalDiv.className = "mono muted";
+      chalDiv.textContent = "challenge: " + String(item.challenge_sha256 || "");
+      changeTd.appendChild(toolDiv);
+      changeTd.appendChild(argsDiv);
+      changeTd.appendChild(chalDiv);
+      tr.appendChild(changeTd);
+
+      tr.appendChild(textCell(String(item.expires_at_utc || ""), "mono"));
+
+      var actTd = document.createElement("td");
+      var actWrap = document.createElement("div");
+      actWrap.className = "actions";
+
+      var approveBtn = document.createElement("button");
+      approveBtn.type = "button";
+      approveBtn.className = "primary";
+      approveBtn.textContent = "Approve (Key)";
+      approveBtn.addEventListener("click", function () {
+        handleApproveStage(item.stage_id);
+      });
+
+      var rejectBtn = document.createElement("button");
+      rejectBtn.type = "button";
+      rejectBtn.className = "danger";
+      rejectBtn.textContent = "Reject";
+      rejectBtn.addEventListener("click", function () {
+        handleRejectStage(item.stage_id);
+      });
+
+      actWrap.appendChild(approveBtn);
+      actWrap.appendChild(rejectBtn);
+      actTd.appendChild(actWrap);
+      tr.appendChild(actTd);
+
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    stagesContainer.appendChild(table);
+  }
+
+  function renderKeys(keys) {
+    clearNode(keysContainer);
+    var list = keys || [];
+    activeKeyCount = list.filter(function (k) {
+      return !k.revoked_at_utc;
+    }).length;
+
+    if (list.length === 0) {
+      var p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "No hardware security keys enrolled yet.";
+      keysContainer.appendChild(p);
+      return;
+    }
+
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    ["Approver", "Credential ID", "AAGUID", "Counter", "Status", "Actions"].forEach(function (h) {
+      var th = document.createElement("th");
+      th.textContent = h;
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    var tbody = document.createElement("tbody");
+    list.forEach(function (k) {
+      var tr = document.createElement("tr");
+      tr.appendChild(textCell(String(k.approver_id || "")));
+      tr.appendChild(textCell(String(k.credential_id_b64url || ""), "mono"));
+      tr.appendChild(textCell(String(k.aaguid || ""), "mono"));
+      tr.appendChild(textCell(String(k.sign_count), "mono"));
+      tr.appendChild(
+        textCell(
+          k.revoked_at_utc ? "Revoked (" + String(k.revoked_at_utc) + ")" : "Active",
+          k.revoked_at_utc ? "status-err" : "status-ok"
+        )
+      );
+
+      var actTd = document.createElement("td");
+      if (!k.revoked_at_utc) {
+        var revokeBtn = document.createElement("button");
+        revokeBtn.type = "button";
+        revokeBtn.className = "danger";
+        revokeBtn.textContent = "Revoke (Key)";
+        revokeBtn.addEventListener("click", function () {
+          handleRevokeKey(k.credential_id_b64url);
+        });
+        actTd.appendChild(revokeBtn);
+      } else {
+        actTd.textContent = "-";
+      }
+      tr.appendChild(actTd);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    keysContainer.appendChild(table);
+  }
+
+  async function refreshAll() {
+    try {
+      var stagesResp = await apiJson("GET", "/v1/ads/stages");
+      var stages = Array.isArray(stagesResp) ? stagesResp : (stagesResp && stagesResp.stages) || [];
+      renderStages(stages);
+
+      var keysResp = await apiJson("GET", "/v1/ads/keys");
+      var keys = Array.isArray(keysResp) ? keysResp : (keysResp && keysResp.keys) || [];
+      renderKeys(keys);
+
+      logLine("Loaded " + stages.length + " staged item(s) and " + keys.length + " key(s).");
+    } catch (err) {
+      logLine("Refresh failed: " + err.message);
+    }
+  }
+
+  async function handleApproveStage(stageId) {
+    try {
+      var approverId = requireApproverId();
+      var proof = await getHardwareAssertionProof("stage_approve", stageId, approverId);
+      var result = await apiJson(
+        "POST",
+        "/v1/ads/stages/" + encodeURIComponent(stageId) + "/approve",
+        proof
+      );
+      var receiptId = result && result.payload ? result.payload.receipt_id : "";
+      logLine("Approved stage " + stageId + (receiptId ? " (receipt " + receiptId + ")" : "."));
+      await refreshAll();
+    } catch (err) {
+      logLine("Approve failed for " + stageId + ": " + err.message);
+    }
+  }
+
+  async function handleRejectStage(stageId) {
+    try {
+      var body = {};
+      var approverId = approverIdInput.value.trim();
+      if (activeKeyCount > 0 && approverId) {
+        body = await getHardwareAssertionProof("stage_reject", stageId, approverId);
+      }
+      await apiJson(
+        "POST",
+        "/v1/ads/stages/" + encodeURIComponent(stageId) + "/reject",
+        body
+      );
+      logLine("Rejected stage " + stageId + ".");
+      await refreshAll();
+    } catch (err) {
+      logLine("Reject failed for " + stageId + ": " + err.message);
+    }
+  }
+
+  async function handleEnrollKey() {
+    try {
+      requireWebAuthn();
+      var targetApprover = newApproverInput.value.trim();
+      if (!targetApprover) {
+        throw new Error("Enter the Approver ID to enrol.");
+      }
+
+      var startPayload = { approver_id: targetApprover };
+      if (activeKeyCount > 0) {
+        var authApprover = requireApproverId();
+        startPayload.authorization = await getHardwareAssertionProof(
+          "key_enroll",
+          targetApprover,
+          authApprover
+        );
+      }
+
+      var startResp = await apiJson("POST", "/v1/ads/keys/enroll/start", startPayload);
+      var ccr = startResp.creation_options || startResp.creationOptions;
+      if (!ccr || !ccr.publicKey) {
+        throw new Error("Server returned invalid registration challenge.");
+      }
+
+      var pk = ccr.publicKey;
+      var createOptions = {
+        rp: pk.rp,
+        user: {
+          id: b64urlToBytes(pk.user.id),
+          name: pk.user.name,
+          displayName: pk.user.displayName
+        },
+        challenge: b64urlToBytes(pk.challenge),
+        pubKeyCredParams: pk.pubKeyCredParams,
+        timeout: pk.timeout || 120000,
+        attestation: pk.attestation || "direct",
+        authenticatorSelection: pk.authenticatorSelection
+      };
+      if (Array.isArray(pk.excludeCredentials)) {
+        createOptions.excludeCredentials = pk.excludeCredentials.map(function (c) {
+          var item = { type: c.type || "public-key", id: b64urlToBytes(c.id) };
+          if (Array.isArray(c.transports) && c.transports.length > 0) {
+            item.transports = c.transports;
+          }
+          return item;
+        });
+      }
+      if (Array.isArray(pk.hints)) {
+        createOptions.hints = pk.hints;
+      }
+      if (Array.isArray(pk.attestationFormats)) {
+        createOptions.attestationFormats = pk.attestationFormats;
+      }
+      if (pk.extensions) {
+        createOptions.extensions = pk.extensions;
+      }
+
+      logLine("Touch the new hardware security key to enrol for '" + targetApprover + "'...");
+      var created = await navigator.credentials.create({ publicKey: createOptions });
+      if (!created || !created.response) {
+        throw new Error("Authenticator returned no registration credential.");
+      }
+
+      var transports =
+        typeof created.response.getTransports === "function"
+          ? created.response.getTransports()
+          : undefined;
+      var regPayload = {
+        registration_id: startResp.registration_id,
+        credential: {
+          id: created.id,
+          rawId: bytesToB64url(created.rawId),
+          type: created.type || "public-key",
+          response: {
+            attestationObject: bytesToB64url(created.response.attestationObject),
+            clientDataJSON: bytesToB64url(created.response.clientDataJSON),
+            transports: transports
+          },
+          extensions:
+            typeof created.getClientExtensionResults === "function"
+              ? created.getClientExtensionResults()
+              : {}
+        }
+      };
+
+      var enrolled = await apiJson("POST", "/v1/ads/keys/enroll/finish", regPayload);
+      logLine(
+        "Enrolled key " +
+          String(enrolled.credential_id_b64url || "") +
+          " for '" +
+          String(enrolled.approver_id || targetApprover) +
+          "' (AAGUID " +
+          String(enrolled.aaguid || "") +
+          ")."
+      );
+      await refreshAll();
+    } catch (err) {
+      logLine("Enrolment failed: " + err.message);
+    }
+  }
+
+  async function handleRevokeKey(credentialId) {
+    try {
+      var authApprover = requireApproverId();
+      var proof = await getHardwareAssertionProof("key_revoke", credentialId, authApprover);
+      await apiJson("POST", "/v1/ads/keys/revoke", {
+        credential_id_b64url: credentialId,
+        proof: proof
+      });
+      logLine("Revoked key " + credentialId + ".");
+      await refreshAll();
+    } catch (err) {
+      logLine("Revoke failed: " + err.message);
+    }
+  }
+
+  refreshBtn.addEventListener("click", refreshAll);
+  enrollBtn.addEventListener("click", handleEnrollKey);
+})();
+</script>
+</body>
+</html>
