@@ -15,6 +15,7 @@
 //! - [`cli`]: `clap` CLI (`icy init`, `icy up`, `icy login`, `icy freeze`/`unfreeze`,
 //!   `icy log local`, `icy pin refresh`)
 
+pub mod ads;
 pub mod cli;
 pub mod decider;
 pub mod decider_context;

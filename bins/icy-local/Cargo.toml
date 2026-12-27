@@ -25,11 +25,18 @@ path = "src/lib.rs"
 name = "icy"
 path = "src/main.rs"
 
+[features]
+default = []
+usb-fido2 = ["dep:ctap-hid-fido2"]
+
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
+cedar-policy.workspace = true
 chrono.workspace = true
 clap.workspace = true
+ctap-hid-fido2 = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
 futures-util.workspace = true
 hex.workspace = true
@@ -40,6 +47,7 @@ icy-auditd.workspace = true
 icy-canon.workspace = true
 icy-config.workspace = true
 icy-decider.workspace = true
+icy-guard.workspace = true
 icy-intent.workspace = true
 icy-local-stack.workspace = true
 icy-ml-types.workspace = true
@@ -50,10 +58,13 @@ icy-store-sqlite.workspace = true
 icy-types.workspace = true
 icy-vault.workspace = true
 icy-vega.workspace = true
+p256.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rust_decimal.workspace = true
 rustix.workspace = true
 serde.workspace = true
+serde_jcs.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
@@ -62,12 +73,14 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 toml.workspace = true
+totp-rs.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
+webauthn-rs.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
