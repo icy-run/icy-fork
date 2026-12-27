@@ -13,22 +13,38 @@
 //! - `POST /v1/ads/keys/revoke`               — revoke an enrolled hardware key (enrolled key required)
 //! - `POST /v1/ads/control/freeze`            — activate Amazon Ads freeze (passwordless, no key required)
 //! - `POST /v1/ads/control/unfreeze`          — clear Amazon Ads freeze (hardware FIDO2 only; TOTP refused)
-//! - `POST /v1/ads/control/policies/reload`   — hot-reload cvc5-verified Cedar tier (hardware FIDO2 only; TOTP refused)
+//! - `POST /v1/ads/control/policies/reload`   — hot-reload cvc5-proven tightening Cedar tier (1 key; loosening refused)
+//! - `GET  /v1/ads/changes`                   — governance overview, config baseline status, and pending changes (admin password)
+//! - `GET  /v1/ads/changes/{change_id}`       — inspect one governance change (admin password)
+//! - `POST /v1/ads/changes/key-enroll/attest/start`  — start candidate hardware key attestation (admin password)
+//! - `POST /v1/ads/changes/key-enroll/attest/finish` — finish candidate attestation (does NOT activate key)
+//! - `POST /v1/ads/changes/nonces`            — issue single-use 32-byte nonce bound to a proposal hash (admin password)
+//! - `POST /v1/ads/changes`                   — propose a key/policy/config governance change (Proof #1)
+//! - `POST /v1/ads/changes/{change_id}/confirm` — co-sign or confirm after 24h wait (Proof #2)
+//! - `POST /v1/ads/changes/{change_id}/cancel`  — cancel pending change (enrolled hardware key or admin password)
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{Extensions, HeaderMap, StatusCode, header};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::http::{Extensions, HeaderMap, Request, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use icy_canon::parse_strict_unique_json;
 use icy_guard::StageStatus;
+use icy_store_sqlite::ads_changes::GovernanceChangeStatus;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
+use crate::ads::changes::{
+    AttestKeyCandidateFinishBody, AttestKeyCandidateStartBody, CancelChangeBody, ConfirmChangeBody,
+    ConfirmedGovernanceOutcome, IssueChangeNonceBody, ProposeChangeBody,
+    validate_ads_tcp_host_headers,
+};
 use crate::ads::control::{ReloadPolicyControlRequest, UnfreezeControlRequest};
 use crate::ads::passkey::{EnrolmentFinishRequest, RevokeKeyRequest, approval_page_response};
 use crate::ads::service::{
@@ -59,11 +75,45 @@ struct ListStagesQuery {
     limit: Option<u32>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListChangesQuery {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+/// Enforces Item H on `/ads` and all `/v1/ads/*` routes: any TCP request (`ConnectInfo<SocketAddr>`)
+/// must present a single `Host` header equal to `localhost:<port>`, `127.0.0.1:<port>`, or
+/// `[::1]:<port>` matching the listener's bound port. Unix domain socket requests are unaffected.
+async fn ads_tcp_host_guard_middleware(
+    State(state): State<AdsRouteState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if req.extensions().get::<ConnectInfo<SocketAddr>>().is_some()
+        && let Some(ads) = state.gateway.ads_service()
+        && let Err(err) = validate_ads_tcp_host_headers(req.headers(), ads.bound_tcp_port())
+    {
+        tracing::warn!(error = %err, "rejected Amazon Ads TCP request with forbidden Host header");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error_code": "ICY_ADS_FORBIDDEN_HOST",
+                "error": err.to_string(),
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 /// Builds the Axum router slice for `/ads` and `/v1/ads/*`, merged into [`crate::server::build_router`].
 ///
 /// Inherits the outer router's `origin_guard_middleware`, `RequestBodyLimitLayer`, `TimeoutLayer`,
-/// and `TraceLayer`. Every route enforces loopback/UDS peer restriction and returns `404 Not Found`
-/// when `[amazon_ads]` is disabled.
+/// and `TraceLayer`. Every route enforces strict TCP `Host` validation (bound port) and
+/// loopback/UDS peer restriction, returning `404 Not Found` when `[amazon_ads]` is disabled.
 pub(crate) fn ads_router(
     gateway: Arc<Gateway>,
     admin_bearer_token: Option<String>,
@@ -102,6 +152,32 @@ pub(crate) fn ads_router(
             "/v1/ads/control/policies/reload",
             post(handle_control_policy_reload),
         )
+        .route(
+            "/v1/ads/changes",
+            get(handle_list_changes).post(handle_propose_change),
+        )
+        .route("/v1/ads/changes/{change_id}", get(handle_get_change))
+        .route(
+            "/v1/ads/changes/key-enroll/attest/start",
+            post(handle_attest_key_candidate_start),
+        )
+        .route(
+            "/v1/ads/changes/key-enroll/attest/finish",
+            post(handle_attest_key_candidate_finish),
+        )
+        .route("/v1/ads/changes/nonces", post(handle_issue_change_nonce))
+        .route(
+            "/v1/ads/changes/{change_id}/confirm",
+            post(handle_confirm_change),
+        )
+        .route(
+            "/v1/ads/changes/{change_id}/cancel",
+            post(handle_cancel_change),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ads_tcp_host_guard_middleware,
+        ))
         .with_state(state)
 }
 
@@ -570,6 +646,273 @@ async fn handle_control_policy_reload(
     };
     match ads.reload_policy(&req).await {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_list_changes(
+    State(state): State<AdsRouteState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Query(query): Query<ListChangesQuery>,
+) -> Response {
+    if let Some(resp) =
+        enforce_admin_auth_parts(state.admin_bearer_token.as_deref(), &extensions, &headers)
+    {
+        return resp;
+    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(resp) => return resp,
+    };
+    let status = match query.status.as_deref() {
+        None => None,
+        Some(raw) => match GovernanceChangeStatus::from_str_strict(&raw.to_ascii_uppercase()) {
+            Some(s) => Some(s),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error_code": "ICY_ADS_INVALID_STATUS",
+                        "error": format!("unknown governance change status '{raw}'"),
+                    })),
+                )
+                    .into_response();
+            }
+        },
+    };
+    match ads.governance_overview(status, query.limit).await {
+        Ok(overview) => (StatusCode::OK, Json(overview)).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_get_change(
+    State(state): State<AdsRouteState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    AxumPath(change_id): AxumPath<String>,
+) -> Response {
+    if let Some(resp) =
+        enforce_admin_auth_parts(state.admin_bearer_token.as_deref(), &extensions, &headers)
+    {
+        return resp;
+    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(resp) => return resp,
+    };
+    match ads.get_governance_change(&change_id).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_attest_key_candidate_start(
+    State(state): State<AdsRouteState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) =
+        enforce_admin_auth_parts(state.admin_bearer_token.as_deref(), &extensions, &headers)
+    {
+        return resp;
+    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(resp) => return resp,
+    };
+    let req: AttestKeyCandidateStartBody = match parse_strict_json_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let bearer = extract_bearer_token(&headers);
+    match ads
+        .attest_key_candidate_start(&req.approver_id, bearer)
+        .await
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_attest_key_candidate_finish(
+    State(state): State<AdsRouteState>,
+    extensions: Extensions,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = enforce_local_peer_ext(&extensions) {
+        return resp;
+    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(resp) => return resp,
+    };
+    let req: AttestKeyCandidateFinishBody = match parse_strict_json_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match ads.attest_key_candidate_finish(req).await {
+        Ok(candidate) => (StatusCode::OK, Json(candidate)).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_issue_change_nonce(
+    State(state): State<AdsRouteState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) =
+        enforce_admin_auth_parts(state.admin_bearer_token.as_deref(), &extensions, &headers)
+    {
+        return resp;
+    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(resp) => return resp,
+    };
+    let req: IssueChangeNonceBody = match parse_strict_json_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match ads.issue_change_nonce(&req).await {
+        Ok(issued) => (StatusCode::OK, Json(issued)).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_propose_change(
+    State(state): State<AdsRouteState>,
+    extensions: Extensions,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = enforce_local_peer_ext(&extensions) {
+        return resp;
+    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(resp) => return resp,
+    };
+    let req: ProposeChangeBody = match parse_strict_json_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match ads.propose_governance_change(req).await {
+        Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_confirm_change(
+    State(state): State<AdsRouteState>,
+    extensions: Extensions,
+    AxumPath(change_id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = enforce_local_peer_ext(&extensions) {
+        return resp;
+    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(resp) => return resp,
+    };
+    let req: ConfirmChangeBody = match parse_strict_json_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match ads.confirm_governance_change(&change_id, req).await {
+        Ok(ConfirmedGovernanceOutcome::KeyEnrolled {
+            change,
+            credential_id_b64url,
+            approver_id,
+        }) => (
+            StatusCode::OK,
+            Json(json!({
+                "applied": true,
+                "change": change,
+                "enrolled_credential_id_b64url": credential_id_b64url,
+                "enrolled_approver_id": approver_id,
+            })),
+        )
+            .into_response(),
+        Ok(ConfirmedGovernanceOutcome::KeyRevoked {
+            change,
+            credential_id_b64url,
+        }) => (
+            StatusCode::OK,
+            Json(json!({
+                "applied": true,
+                "change": change,
+                "revoked_credential_id_b64url": credential_id_b64url,
+            })),
+        )
+            .into_response(),
+        Ok(ConfirmedGovernanceOutcome::PolicyReloaded { change, bundle }) => (
+            StatusCode::OK,
+            Json(json!({
+                "applied": true,
+                "change": change,
+                "bundle_metadata": bundle.metadata,
+            })),
+        )
+            .into_response(),
+        Ok(ConfirmedGovernanceOutcome::ConfigAccepted {
+            change,
+            accepted_at_utc,
+            accepted_by,
+        }) => (
+            StatusCode::OK,
+            Json(json!({
+                "applied": true,
+                "change": change,
+                "accepted_at_utc": accepted_at_utc,
+                "accepted_by": accepted_by,
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_cancel_change(
+    State(state): State<AdsRouteState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    AxumPath(change_id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = enforce_local_peer_ext(&extensions) {
+        return resp;
+    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(resp) => return resp,
+    };
+    let req: CancelChangeBody = if body.iter().all(u8::is_ascii_whitespace) {
+        CancelChangeBody::default()
+    } else {
+        match parse_strict_json_body(&body) {
+            Ok(req) => req,
+            Err(resp) => return resp,
+        }
+    };
+    let admin_authenticated = is_admin_bearer_valid(state.admin_bearer_token.as_deref(), &headers);
+    match ads
+        .cancel_governance_change(&change_id, req, admin_authenticated)
+        .await
+    {
+        Ok(cancelled_by) => (
+            StatusCode::OK,
+            Json(json!({
+                "change_id": change_id,
+                "status": "CANCELLED",
+                "cancelled_by": cancelled_by,
+            })),
+        )
+            .into_response(),
         Err(err) => api_error_response(err),
     }
 }

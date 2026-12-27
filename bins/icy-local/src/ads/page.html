@@ -60,10 +60,12 @@
     margin-bottom: 16px;
   }
   .hidden { display: none; }
+  .mt-sm { margin-top: 8px; }
+  .mt-md { margin-top: 12px; }
   .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
   .field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 220px; }
   label { font-size: 0.82rem; font-weight: 600; color: var(--muted); }
-  input {
+  input, select, textarea {
     padding: 8px 10px;
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -71,6 +73,7 @@
     color: var(--text);
     font: inherit;
   }
+  textarea { width: 100%; min-height: 110px; resize: vertical; }
   button {
     padding: 8px 14px;
     border: 1px solid var(--border);
@@ -115,6 +118,8 @@
   <p class="subtitle">Local hardware security-key approvals and FIDO2 enrolment (RP ID: <code>localhost</code>).</p>
 
   <div id="host-warning" class="warn hidden"></div>
+  <div id="alert-warning" class="warn hidden"></div>
+  <div id="config-warning" class="warn hidden"></div>
 
   <section class="card">
     <h2>Operator Session</h2>
@@ -128,9 +133,10 @@
         <input id="approver-id" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. alice">
       </div>
       <div>
-        <button id="btn-refresh" class="primary" type="button">Refresh Waiting Items &amp; Keys</button>
+        <button id="btn-refresh" class="primary" type="button">Refresh Waiting Items, Keys &amp; Changes</button>
       </div>
     </div>
+    <p id="people-summary" class="muted"></p>
   </section>
 
   <section class="card">
@@ -150,8 +156,46 @@
         <button id="btn-enroll" class="primary" type="button">Enrol Security Key</button>
       </div>
     </div>
-    <p id="enroll-hint" class="muted">The first security key uses the admin password. Adding or revoking any key afterward requires touching an already-enrolled security key.</p>
+    <p id="enroll-hint" class="muted">The first security key uses the admin password. Adding or removing any key afterward requires two different people (distinct approver IDs), or a 24-hour alert wait when only one person is enrolled (removing a lost key may also use the 24-hour wait).</p>
     <div id="keys-container"></div>
+  </section>
+
+  <section class="card">
+    <h2>Pending &amp; Recent Security Changes (Two People / 24h Wait)</h2>
+    <div id="config-accept-bar" class="row hidden">
+      <button id="btn-propose-config" class="primary" type="button">Propose Accepting Current icy.toml Limits (Key)</button>
+    </div>
+    <p id="changes-empty" class="muted">Refresh to view pending key, policy, and config changes.</p>
+    <div id="changes-container"></div>
+  </section>
+
+  <section class="card">
+    <h2>Controls &amp; Policy Reload</h2>
+    <div class="row">
+      <div>
+        <button id="btn-freeze" class="danger" type="button">Freeze Amazon Ads</button>
+      </div>
+      <div>
+        <button id="btn-unfreeze" class="primary" type="button">Unfreeze (1 Key)</button>
+      </div>
+    </div>
+    <div class="row mt-md">
+      <div class="field">
+        <label for="policy-tier">Policy Tier</label>
+        <select id="policy-tier">
+          <option value="auto">auto</option>
+          <option value="stage">stage</option>
+        </select>
+      </div>
+    </div>
+    <div class="field mt-sm">
+      <label for="policy-src">Replacement Cedar Policy Source</label>
+      <textarea id="policy-src" class="mono" spellcheck="false" placeholder="Paste replacement Cedar policy source..."></textarea>
+    </div>
+    <div class="actions mt-sm">
+      <button id="btn-policy-tighten" type="button">Reload Tightening (1 Key)</button>
+      <button id="btn-policy-propose" class="primary" type="button">Propose Policy Change (2 People / 24h)</button>
+    </div>
   </section>
 
   <section class="card">
@@ -165,6 +209,9 @@
   "use strict";
 
   var hostWarning = document.getElementById("host-warning");
+  var alertWarning = document.getElementById("alert-warning");
+  var configWarning = document.getElementById("config-warning");
+  var peopleSummary = document.getElementById("people-summary");
   var adminTokenInput = document.getElementById("admin-token");
   var approverIdInput = document.getElementById("approver-id");
   var newApproverInput = document.getElementById("new-approver-id");
@@ -173,9 +220,21 @@
   var stagesEmpty = document.getElementById("stages-empty");
   var stagesContainer = document.getElementById("stages-container");
   var keysContainer = document.getElementById("keys-container");
+  var configAcceptBar = document.getElementById("config-accept-bar");
+  var proposeConfigBtn = document.getElementById("btn-propose-config");
+  var changesEmpty = document.getElementById("changes-empty");
+  var changesContainer = document.getElementById("changes-container");
+  var freezeBtn = document.getElementById("btn-freeze");
+  var unfreezeBtn = document.getElementById("btn-unfreeze");
+  var policyTierSelect = document.getElementById("policy-tier");
+  var policySrcInput = document.getElementById("policy-src");
+  var policyTightenBtn = document.getElementById("btn-policy-tighten");
+  var policyProposeBtn = document.getElementById("btn-policy-propose");
   var logEl = document.getElementById("log");
 
   var activeKeyCount = 0;
+  var activePeopleCount = 0;
+  var latestConfigBaseline = null;
 
   if (window.location.hostname !== "localhost") {
     hostWarning.classList.remove("hidden");
@@ -275,13 +334,56 @@
     return id;
   }
 
-  async function getHardwareAssertionProof(purpose, subject, approverId) {
+  function bytesToHex(buf) {
+    var bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    var out = "";
+    for (var i = 0; i < bytes.length; i += 1) {
+      out += bytes[i].toString(16).padStart(2, "0");
+    }
+    return out;
+  }
+
+  async function sha256HexBytes(bytes) {
+    var digest = await crypto.subtle.digest("SHA-256", bytes);
+    return bytesToHex(new Uint8Array(digest));
+  }
+
+  async function computeProposalHashHex(jcsJsonString) {
+    var enc = new TextEncoder();
+    var prefix = enc.encode("icy.v1.ads_change_proposal\0");
+    var payload = enc.encode(jcsJsonString);
+    var combined = new Uint8Array(prefix.length + payload.length);
+    combined.set(prefix, 0);
+    combined.set(payload, prefix.length);
+    return sha256HexBytes(combined);
+  }
+
+  async function getHardwareAssertionProof(purpose, subject, approverId, extraBody) {
     requireWebAuthn();
-    var issued = await apiJson("POST", "/v1/ads/nonces", {
+    var body = Object.assign({
       purpose: purpose,
       subject: subject,
       approver_id: approverId
-    });
+    }, extraBody || {});
+    var issued = await apiJson("POST", "/v1/ads/nonces", body);
+    return runBrowserAssertion(issued, purpose + " (" + subject + ")");
+  }
+
+  async function getChangeHardwareProof(purpose, proposalHashHex, approverId, changeId) {
+    requireWebAuthn();
+    var reqBody = {
+      purpose: purpose,
+      proposal_hash_hex: proposalHashHex,
+      approver_id: approverId
+    };
+    if (changeId) {
+      reqBody.change_id = changeId;
+    }
+    var issued = await apiJson("POST", "/v1/ads/changes/nonces", reqBody);
+    return runBrowserAssertion(issued, purpose + " (" + proposalHashHex.slice(0, 12) + "...)");
+  }
+
+  async function runBrowserAssertion(issued, label) {
     var pk = issued.publicKey || issued.public_key;
     if (!pk || !pk.challenge) {
       throw new Error("Server returned invalid assertion challenge.");
@@ -307,7 +409,7 @@
       publicKeyOptions.hints = pk.hints;
     }
 
-    logLine("Touch your hardware security key for " + purpose + " (" + subject + ")...");
+    logLine("Touch your hardware security key for " + label + "...");
     var cred = await navigator.credentials.get({ publicKey: publicKeyOptions });
     if (!cred || !cred.response) {
       throw new Error("Authenticator returned no assertion.");
@@ -484,14 +586,27 @@
 
       var actTd = document.createElement("td");
       if (!k.revoked_at_utc) {
+        var actWrap = document.createElement("div");
+        actWrap.className = "actions";
         var revokeBtn = document.createElement("button");
         revokeBtn.type = "button";
         revokeBtn.className = "danger";
-        revokeBtn.textContent = "Revoke (Key)";
+        revokeBtn.textContent = activePeopleCount >= 2 ? "Propose Revoke (2 People)" : "Propose Revoke (24h Wait)";
         revokeBtn.addEventListener("click", function () {
-          handleRevokeKey(k.credential_id_b64url);
+          handleProposeRevokeKey(k.credential_id_b64url, k.approver_id, false);
         });
-        actTd.appendChild(revokeBtn);
+        actWrap.appendChild(revokeBtn);
+
+        if (activePeopleCount >= 2) {
+          var lostBtn = document.createElement("button");
+          lostBtn.type = "button";
+          lostBtn.textContent = "Revoke Lost Key (24h Wait)";
+          lostBtn.addEventListener("click", function () {
+            handleProposeRevokeKey(k.credential_id_b64url, k.approver_id, true);
+          });
+          actWrap.appendChild(lostBtn);
+        }
+        actTd.appendChild(actWrap);
       } else {
         actTd.textContent = "-";
       }
@@ -502,17 +617,160 @@
     keysContainer.appendChild(table);
   }
 
+  function renderGovernance(overview) {
+    activePeopleCount = Number(overview.active_people_count || 0);
+    latestConfigBaseline = overview.config_baseline || null;
+    var names = Array.isArray(overview.active_people) ? overview.active_people.join(", ") : "";
+    peopleSummary.textContent =
+      "Enrolled people (distinct approver IDs): " +
+      String(activePeopleCount) +
+      (names ? " (" + names + ")" : "") +
+      " | Alert channels: " +
+      (Array.isArray(overview.alert_channels) && overview.alert_channels.length > 0
+        ? overview.alert_channels.join(", ")
+        : "none");
+
+    if (overview.alert_warning) {
+      alertWarning.classList.remove("hidden");
+      alertWarning.textContent = String(overview.alert_warning);
+    } else {
+      alertWarning.classList.add("hidden");
+      alertWarning.textContent = "";
+    }
+
+    if (latestConfigBaseline && latestConfigBaseline.health !== "sealed") {
+      configWarning.classList.remove("hidden");
+      var lines = [String(latestConfigBaseline.reason || "icy.toml settings require acceptance.")];
+      if (Array.isArray(latestConfigBaseline.loosening_diffs)) {
+        latestConfigBaseline.loosening_diffs.forEach(function (d) {
+          lines.push("- " + String(d.path || "") + ": " + String(d.detail || ""));
+        });
+      }
+      configWarning.textContent = lines.join("\n");
+      configAcceptBar.classList.remove("hidden");
+    } else {
+      configWarning.classList.add("hidden");
+      configWarning.textContent = "";
+      configAcceptBar.classList.add("hidden");
+    }
+
+    clearNode(changesContainer);
+    var list = Array.isArray(overview.changes) ? overview.changes : [];
+    if (list.length === 0) {
+      changesEmpty.classList.remove("hidden");
+      changesEmpty.textContent = "No pending or recent security changes.";
+      return;
+    }
+    changesEmpty.classList.add("hidden");
+
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    ["Change", "Mode / Status", "Initiator", "Timing & Alerts", "Actions"].forEach(function (h) {
+      var th = document.createElement("th");
+      th.textContent = h;
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    var tbody = document.createElement("tbody");
+    list.forEach(function (c) {
+      var tr = document.createElement("tr");
+
+      var infoTd = document.createElement("td");
+      var kindDiv = document.createElement("div");
+      kindDiv.textContent = String(c.kind || "") + " (" + String(c.change_id || "") + ")";
+      var propDiv = document.createElement("div");
+      propDiv.className = "mono muted";
+      propDiv.textContent = JSON.stringify(c.proposal || {});
+      var hashDiv = document.createElement("div");
+      hashDiv.className = "mono muted";
+      hashDiv.textContent = "hash: " + String(c.proposal_hash_hex || "");
+      infoTd.appendChild(kindDiv);
+      infoTd.appendChild(propDiv);
+      infoTd.appendChild(hashDiv);
+      tr.appendChild(infoTd);
+
+      var statusText = String(c.approval_mode || "") + " / " + String(c.status || "");
+      if (c.resolved_by) {
+        statusText += " (" + String(c.resolved_by) + ")";
+      }
+      tr.appendChild(textCell(statusText, c.status === "APPLIED" ? "status-ok" : (c.status === "PENDING" ? "" : "status-err")));
+      tr.appendChild(textCell(String(c.initiator_approver_id || "")));
+
+      var timeTd = document.createElement("td");
+      var expDiv = document.createElement("div");
+      expDiv.className = "mono muted";
+      expDiv.textContent = (c.confirm_after_utc ? "confirm after: " + String(c.confirm_after_utc) + " | " : "") +
+        "expires: " + String(c.expires_at_utc || "");
+      timeTd.appendChild(expDiv);
+      if (c.alert_status && c.alert_status.warning) {
+        var warnDiv = document.createElement("div");
+        warnDiv.className = "status-err";
+        warnDiv.textContent = String(c.alert_status.warning);
+        timeTd.appendChild(warnDiv);
+      } else if (c.alert_status && Array.isArray(c.alert_status.delivered_channels) && c.alert_status.delivered_channels.length > 0) {
+        var sentDiv = document.createElement("div");
+        sentDiv.className = "status-ok";
+        sentDiv.textContent = "Alert sent via: " + c.alert_status.delivered_channels.join(", ");
+        timeTd.appendChild(sentDiv);
+      }
+      tr.appendChild(timeTd);
+
+      var actTd = document.createElement("td");
+      if (c.status === "PENDING") {
+        var wrap = document.createElement("div");
+        wrap.className = "actions";
+        var confirmBtn = document.createElement("button");
+        confirmBtn.type = "button";
+        confirmBtn.className = "primary";
+        confirmBtn.textContent = c.approval_mode === "timelock_24h" ? "Confirm / Co-sign (Key)" : "Co-sign (2nd Person Key)";
+        confirmBtn.addEventListener("click", function () {
+          handleConfirmChange(c);
+        });
+        var cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "danger";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", function () {
+          handleCancelChange(c);
+        });
+        wrap.appendChild(confirmBtn);
+        wrap.appendChild(cancelBtn);
+        actTd.appendChild(wrap);
+      } else {
+        actTd.textContent = "-";
+      }
+      tr.appendChild(actTd);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    changesContainer.appendChild(table);
+  }
+
   async function refreshAll() {
     try {
       var stagesResp = await apiJson("GET", "/v1/ads/stages");
       var stages = Array.isArray(stagesResp) ? stagesResp : (stagesResp && stagesResp.stages) || [];
       renderStages(stages);
 
+      var changesResp = await apiJson("GET", "/v1/ads/changes");
+      renderGovernance(changesResp);
+
       var keysResp = await apiJson("GET", "/v1/ads/keys");
       var keys = Array.isArray(keysResp) ? keysResp : (keysResp && keysResp.keys) || [];
       renderKeys(keys);
 
-      logLine("Loaded " + stages.length + " staged item(s) and " + keys.length + " key(s).");
+      logLine(
+        "Loaded " +
+          stages.length +
+          " staged item(s), " +
+          keys.length +
+          " key(s), and " +
+          ((changesResp && changesResp.changes && changesResp.changes.length) || 0) +
+          " governance change(s)."
+      );
     } catch (err) {
       logLine("Refresh failed: " + err.message);
     }
@@ -554,6 +812,74 @@
     }
   }
 
+  async function runCreateCeremony(startResp, targetApprover) {
+    var ccr = startResp.creation_options || startResp.creationOptions;
+    if (!ccr || !ccr.publicKey) {
+      throw new Error("Server returned invalid registration challenge.");
+    }
+
+    var pk = ccr.publicKey;
+    var createOptions = {
+      rp: pk.rp,
+      user: {
+        id: b64urlToBytes(pk.user.id),
+        name: pk.user.name,
+        displayName: pk.user.displayName
+      },
+      challenge: b64urlToBytes(pk.challenge),
+      pubKeyCredParams: pk.pubKeyCredParams,
+      timeout: pk.timeout || 120000,
+      attestation: pk.attestation || "direct",
+      authenticatorSelection: pk.authenticatorSelection
+    };
+    if (Array.isArray(pk.excludeCredentials)) {
+      createOptions.excludeCredentials = pk.excludeCredentials.map(function (c) {
+        var item = { type: c.type || "public-key", id: b64urlToBytes(c.id) };
+        if (Array.isArray(c.transports) && c.transports.length > 0) {
+          item.transports = c.transports;
+        }
+        return item;
+      });
+    }
+    if (Array.isArray(pk.hints)) {
+      createOptions.hints = pk.hints;
+    }
+    if (Array.isArray(pk.attestationFormats)) {
+      createOptions.attestationFormats = pk.attestationFormats;
+    }
+    if (pk.extensions) {
+      createOptions.extensions = pk.extensions;
+    }
+
+    logLine("Touch the new hardware security key to attest for '" + targetApprover + "'...");
+    var created = await navigator.credentials.create({ publicKey: createOptions });
+    if (!created || !created.response) {
+      throw new Error("Authenticator returned no registration credential.");
+    }
+
+    var transports =
+      typeof created.response.getTransports === "function"
+        ? created.response.getTransports()
+        : undefined;
+    return {
+      registration_id: startResp.registration_id,
+      credential: {
+        id: created.id,
+        rawId: bytesToB64url(created.rawId),
+        type: created.type || "public-key",
+        response: {
+          attestationObject: bytesToB64url(created.response.attestationObject),
+          clientDataJSON: bytesToB64url(created.response.clientDataJSON),
+          transports: transports
+        },
+        extensions:
+          typeof created.getClientExtensionResults === "function"
+            ? created.getClientExtensionResults()
+            : {}
+      }
+    };
+  }
+
   async function handleEnrollKey() {
     try {
       requireWebAuthn();
@@ -562,116 +888,266 @@
         throw new Error("Enter the Approver ID to enrol.");
       }
 
-      var startPayload = { approver_id: targetApprover };
-      if (activeKeyCount > 0) {
+      if (activeKeyCount === 0) {
+        var startResp = await apiJson("POST", "/v1/ads/keys/enroll/start", {
+          approver_id: targetApprover
+        });
+        var regPayload = await runCreateCeremony(startResp, targetApprover);
+        var enrolled = await apiJson("POST", "/v1/ads/keys/enroll/finish", regPayload);
+        logLine(
+          "Enrolled first key " +
+            String(enrolled.credential_id_b64url || "") +
+            " for '" +
+            String(enrolled.approver_id || targetApprover) +
+            "' (AAGUID " +
+            String(enrolled.aaguid || "") +
+            ")."
+        );
+      } else {
         var authApprover = requireApproverId();
-        startPayload.authorization = await getHardwareAssertionProof(
-          "key_enroll",
-          targetApprover,
-          authApprover
+        var candStart = await apiJson("POST", "/v1/ads/changes/key-enroll/attest/start", {
+          approver_id: targetApprover
+        });
+        var candReg = await runCreateCeremony(candStart, targetApprover);
+        var cand = await apiJson("POST", "/v1/ads/changes/key-enroll/attest/finish", candReg);
+        var proof = await getChangeHardwareProof(
+          "change_approve",
+          cand.proposal_hash_hex,
+          authApprover,
+          null
+        );
+        var change = await apiJson("POST", "/v1/ads/changes", {
+          kind: "key_enroll",
+          candidate_id: cand.candidate_id,
+          proof: proof
+        });
+        logLine(
+          "Proposed adding key for '" +
+            targetApprover +
+            "' (change " +
+            String(change.change_id || "") +
+            ", mode=" +
+            String(change.approval_mode || "") +
+            ")."
         );
       }
-
-      var startResp = await apiJson("POST", "/v1/ads/keys/enroll/start", startPayload);
-      var ccr = startResp.creation_options || startResp.creationOptions;
-      if (!ccr || !ccr.publicKey) {
-        throw new Error("Server returned invalid registration challenge.");
-      }
-
-      var pk = ccr.publicKey;
-      var createOptions = {
-        rp: pk.rp,
-        user: {
-          id: b64urlToBytes(pk.user.id),
-          name: pk.user.name,
-          displayName: pk.user.displayName
-        },
-        challenge: b64urlToBytes(pk.challenge),
-        pubKeyCredParams: pk.pubKeyCredParams,
-        timeout: pk.timeout || 120000,
-        attestation: pk.attestation || "direct",
-        authenticatorSelection: pk.authenticatorSelection
-      };
-      if (Array.isArray(pk.excludeCredentials)) {
-        createOptions.excludeCredentials = pk.excludeCredentials.map(function (c) {
-          var item = { type: c.type || "public-key", id: b64urlToBytes(c.id) };
-          if (Array.isArray(c.transports) && c.transports.length > 0) {
-            item.transports = c.transports;
-          }
-          return item;
-        });
-      }
-      if (Array.isArray(pk.hints)) {
-        createOptions.hints = pk.hints;
-      }
-      if (Array.isArray(pk.attestationFormats)) {
-        createOptions.attestationFormats = pk.attestationFormats;
-      }
-      if (pk.extensions) {
-        createOptions.extensions = pk.extensions;
-      }
-
-      logLine("Touch the new hardware security key to enrol for '" + targetApprover + "'...");
-      var created = await navigator.credentials.create({ publicKey: createOptions });
-      if (!created || !created.response) {
-        throw new Error("Authenticator returned no registration credential.");
-      }
-
-      var transports =
-        typeof created.response.getTransports === "function"
-          ? created.response.getTransports()
-          : undefined;
-      var regPayload = {
-        registration_id: startResp.registration_id,
-        credential: {
-          id: created.id,
-          rawId: bytesToB64url(created.rawId),
-          type: created.type || "public-key",
-          response: {
-            attestationObject: bytesToB64url(created.response.attestationObject),
-            clientDataJSON: bytesToB64url(created.response.clientDataJSON),
-            transports: transports
-          },
-          extensions:
-            typeof created.getClientExtensionResults === "function"
-              ? created.getClientExtensionResults()
-              : {}
-        }
-      };
-
-      var enrolled = await apiJson("POST", "/v1/ads/keys/enroll/finish", regPayload);
-      logLine(
-        "Enrolled key " +
-          String(enrolled.credential_id_b64url || "") +
-          " for '" +
-          String(enrolled.approver_id || targetApprover) +
-          "' (AAGUID " +
-          String(enrolled.aaguid || "") +
-          ")."
-      );
       await refreshAll();
     } catch (err) {
       logLine("Enrolment failed: " + err.message);
     }
   }
 
-  async function handleRevokeKey(credentialId) {
+  async function handleProposeRevokeKey(credentialId, targetApproverId, useTimelock) {
     try {
       var authApprover = requireApproverId();
-      var proof = await getHardwareAssertionProof("key_revoke", credentialId, authApprover);
-      await apiJson("POST", "/v1/ads/keys/revoke", {
+      var jcs = JSON.stringify({
         credential_id_b64url: credentialId,
+        kind: "key_revoke",
+        target_approver_id: targetApproverId
+      });
+      var proposalHash = await computeProposalHashHex(jcs);
+      var proof = await getChangeHardwareProof("change_approve", proposalHash, authApprover, null);
+      var change = await apiJson("POST", "/v1/ads/changes", {
+        kind: "key_revoke",
+        credential_id_b64url: credentialId,
+        use_timelock: Boolean(useTimelock),
         proof: proof
       });
-      logLine("Revoked key " + credentialId + ".");
+      logLine(
+        "Proposed revoking key " +
+          credentialId +
+          " (change " +
+          String(change.change_id || "") +
+          ", mode=" +
+          String(change.approval_mode || "") +
+          ")."
+      );
       await refreshAll();
     } catch (err) {
-      logLine("Revoke failed: " + err.message);
+      logLine("Revoke proposal failed: " + err.message);
+    }
+  }
+
+  async function handleProposeAcceptConfig() {
+    try {
+      if (!latestConfigBaseline) {
+        throw new Error("Refresh first to load the current icy.toml baseline status.");
+      }
+      var authApprover = requireApproverId();
+      var proof = await getChangeHardwareProof(
+        "change_approve",
+        latestConfigBaseline.candidate_proposal_hash_hex,
+        authApprover,
+        null
+      );
+      var change = await apiJson("POST", "/v1/ads/changes", {
+        kind: "config_accept",
+        config_snapshot_sha256: latestConfigBaseline.candidate_snapshot_sha256,
+        proof: proof
+      });
+      logLine(
+        "Proposed accepting current icy.toml config (change " +
+          String(change.change_id || "") +
+          ", mode=" +
+          String(change.approval_mode || "") +
+          ")."
+      );
+      await refreshAll();
+    } catch (err) {
+      logLine("Config acceptance proposal failed: " + err.message);
+    }
+  }
+
+  async function handleConfirmChange(change) {
+    try {
+      var authApprover = requireApproverId();
+      var proof = await getChangeHardwareProof(
+        "change_approve",
+        change.proposal_hash_hex,
+        authApprover,
+        null
+      );
+      await apiJson(
+        "POST",
+        "/v1/ads/changes/" + encodeURIComponent(change.change_id) + "/confirm",
+        { proof: proof }
+      );
+      logLine("Confirmed and applied governance change " + String(change.change_id) + ".");
+      await refreshAll();
+    } catch (err) {
+      logLine("Confirm failed for " + String(change.change_id) + ": " + err.message);
+    }
+  }
+
+  async function handleCancelChange(change) {
+    try {
+      var body = {};
+      var authApprover = approverIdInput.value.trim();
+      if (activeKeyCount > 0 && authApprover) {
+        body.proof = await getChangeHardwareProof(
+          "change_cancel",
+          change.proposal_hash_hex,
+          authApprover,
+          change.change_id
+        );
+      }
+      await apiJson(
+        "POST",
+        "/v1/ads/changes/" + encodeURIComponent(change.change_id) + "/cancel",
+        body
+      );
+      logLine("Cancelled governance change " + String(change.change_id) + ".");
+      await refreshAll();
+    } catch (err) {
+      logLine("Cancel failed for " + String(change.change_id) + ": " + err.message);
+    }
+  }
+
+  async function handleFreeze() {
+    try {
+      await apiJson("POST", "/v1/ads/control/freeze", {});
+      logLine("Amazon Ads freeze activated.");
+    } catch (err) {
+      logLine("Freeze failed: " + err.message);
+    }
+  }
+
+  async function handleUnfreeze() {
+    try {
+      var authApprover = requireApproverId();
+      var proof = await getHardwareAssertionProof("control_unfreeze", "global_freeze", authApprover);
+      await apiJson("POST", "/v1/ads/control/unfreeze", {
+        nonce_b64url: proof.nonce_b64url,
+        approver_id: authApprover,
+        proof: {
+          method: proof.method,
+          credential_id_b64url: proof.credential_id_b64url,
+          authenticator_data_b64url: proof.authenticator_data_b64url,
+          client_data_json_b64url: proof.client_data_json_b64url,
+          signature_b64url: proof.signature_b64url
+        }
+      });
+      logLine("Amazon Ads freeze cleared with hardware security key.");
+    } catch (err) {
+      logLine("Unfreeze failed: " + err.message);
+    }
+  }
+
+  async function handlePolicyTighten() {
+    try {
+      var authApprover = requireApproverId();
+      var tier = policyTierSelect.value;
+      var src = policySrcInput.value;
+      if (!src.trim()) {
+        throw new Error("Paste replacement Cedar policy source first.");
+      }
+      var srcHash = await sha256HexBytes(new TextEncoder().encode(src));
+      var proof = await getHardwareAssertionProof("control_policy_reload", tier, authApprover, {
+        policy_src_sha256: srcHash
+      });
+      await apiJson("POST", "/v1/ads/control/policies/reload", {
+        tier: tier,
+        policy_src: src,
+        nonce_b64url: proof.nonce_b64url,
+        approver_id: authApprover,
+        proof: {
+          method: proof.method,
+          credential_id_b64url: proof.credential_id_b64url,
+          authenticator_data_b64url: proof.authenticator_data_b64url,
+          client_data_json_b64url: proof.client_data_json_b64url,
+          signature_b64url: proof.signature_b64url
+        }
+      });
+      logLine("Reloaded tightened '" + tier + "' policy tier with 1 key.");
+    } catch (err) {
+      logLine("Tightening reload failed: " + err.message);
+    }
+  }
+
+  async function handlePolicyPropose() {
+    try {
+      var authApprover = requireApproverId();
+      var tier = policyTierSelect.value;
+      var src = policySrcInput.value;
+      if (!src.trim()) {
+        throw new Error("Paste replacement Cedar policy source first.");
+      }
+      var srcHash = await sha256HexBytes(new TextEncoder().encode(src));
+      var jcs = JSON.stringify({
+        kind: "policy_reload",
+        policy_src_sha256: srcHash,
+        tier: tier
+      });
+      var proposalHash = await computeProposalHashHex(jcs);
+      var proof = await getChangeHardwareProof("change_approve", proposalHash, authApprover, null);
+      var change = await apiJson("POST", "/v1/ads/changes", {
+        kind: "policy_reload",
+        tier: tier,
+        policy_src: src,
+        proof: proof
+      });
+      logLine(
+        "Proposed policy reload for '" +
+          tier +
+          "' (change " +
+          String(change.change_id || "") +
+          ", mode=" +
+          String(change.approval_mode || "") +
+          ")."
+      );
+      await refreshAll();
+    } catch (err) {
+      logLine("Policy proposal failed: " + err.message);
     }
   }
 
   refreshBtn.addEventListener("click", refreshAll);
   enrollBtn.addEventListener("click", handleEnrollKey);
+  proposeConfigBtn.addEventListener("click", handleProposeAcceptConfig);
+  freezeBtn.addEventListener("click", handleFreeze);
+  unfreezeBtn.addEventListener("click", handleUnfreeze);
+  policyTightenBtn.addEventListener("click", handlePolicyTighten);
+  policyProposeBtn.addEventListener("click", handlePolicyPropose);
 })();
 </script>
 </body>
