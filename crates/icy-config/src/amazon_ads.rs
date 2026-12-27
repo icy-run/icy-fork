@@ -497,9 +497,64 @@ fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
+fn percent_decode_ascii(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            let b = (hi << 4) | lo;
+            if b.is_ascii() {
+                out.push(b as char);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_url_path_segments(path: &str) -> String {
+    let decoded = percent_decode_ascii(path);
+    let mut segments: Vec<String> = Vec::new();
+    for raw_seg in decoded.split('/') {
+        let seg = raw_seg.to_ascii_lowercase();
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segments.pop();
+        } else {
+            segments.push(seg);
+        }
+    }
+    if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
 fn is_lite_mcp_path(path: &str) -> bool {
-    let lower = path.trim_end_matches('/').to_ascii_lowercase();
-    lower == "/mcp/lite" || lower.starts_with("/mcp/lite/") || lower.ends_with("/mcp/lite")
+    let normalized = normalize_url_path_segments(path);
+    normalized == "/mcp/lite"
+        || normalized.starts_with("/mcp/lite/")
+        || normalized.ends_with("/mcp/lite")
+        || normalized.contains("/mcp/lite/")
 }
 
 fn validate_guarded_upstream_url(
@@ -541,9 +596,21 @@ fn validate_guarded_upstream_url(
     }
 
     let host = parsed.host_str().unwrap_or_default();
-    if !is_amazon_ads_host(host) {
+    if host.ends_with('.') || !is_amazon_ads_host(host) {
         return Err(ConfigError::Validation(format!(
             "amazon_ads.accounts.{handle_id} upstream '{upstream_name}' host '{host}' is not an official Amazon Ads MCP endpoint (advertising-ai[-eu|-fe].amazon.com) or loopback"
+        )));
+    }
+
+    if parsed.port_or_known_default() != Some(443) {
+        return Err(ConfigError::Validation(format!(
+            "amazon_ads.accounts.{handle_id} upstream '{upstream_name}' must use standard HTTPS port 443"
+        )));
+    }
+
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ConfigError::Validation(format!(
+            "amazon_ads.accounts.{handle_id} upstream '{upstream_name}' must not contain query parameters or URL fragments"
         )));
     }
 
@@ -856,6 +923,43 @@ context_file = "/var/lib/icy/ads-context.json"
             assert!(
                 parse_config(&toml).is_err(),
                 "expected outside_check_secs={invalid} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn review_url_port_query_fragment_dot_percent_lite_and_subdomain_host_checks() {
+        // Remote URLs with non-443 port, query, fragment, trailing dot, or obfuscated /mcp/lite must fail!
+        for bad_url in [
+            "https://advertising-ai.amazon.com:8443/mcp",
+            "https://advertising-ai.amazon.com/mcp?foo=bar",
+            "https://advertising-ai.amazon.com/mcp#frag",
+            "https://advertising-ai.amazon.com./mcp",
+            "http://127.0.0.1:18080/mcp/%6cite",
+            "http://127.0.0.1:18080/mcp//lite",
+            "http://127.0.0.1:18080/mcp/./lite",
+        ] {
+            let toml = VALID_ADS_TOML.replace("https://advertising-ai.amazon.com/mcp", bad_url);
+            assert!(
+                parse_config(&toml).is_err(),
+                "expected guarded URL '{bad_url}' to be rejected"
+            );
+        }
+
+        // Unguarded upstreams targeting deeper/regional Amazon Ads hosts must fail!
+        for unguarded_url in [
+            "https://sub.advertising-ai.amazon.com/mcp",
+            "https://advertising-ai.eu.amazon.com/mcp",
+            "https://advertising-api.eu.amazon.com/v2/campaigns",
+            "https://advertising.amazon.com/mcp",
+            "https://ads.amazon.com/mcp",
+        ] {
+            let toml = format!(
+                "{VALID_ADS_TOML}\n[upstreams.bypass]\ntransport = \"http\"\nurl = \"{unguarded_url}\"\n"
+            );
+            assert!(
+                parse_config(&toml).is_err(),
+                "expected unguarded Amazon Ads host '{unguarded_url}' to be rejected"
             );
         }
     }

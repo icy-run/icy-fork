@@ -304,23 +304,37 @@ pub fn is_amazon_ads_host(host: &str) -> bool {
 }
 
 /// Returns `true` if `host` looks like an Amazon Ads endpoint (official MCP hosts or any
-/// `advertising-ai*.amazon.*` / `advertising-api*.amazon.*` host). Used at config load to
-/// ensure no unguarded upstream points at Amazon Ads alongside `[amazon_ads]`.
+/// `*.amazon.*` advertising/ads subdomain such as `sub.advertising-ai.amazon.com`,
+/// `advertising-ai.eu.amazon.com`, `advertising-api*.amazon.*`, `advertising.amazon.*`, or
+/// `ads.amazon.*`). Used at config load to ensure no unguarded upstream points at Amazon Ads
+/// alongside `[amazon_ads]`.
 #[must_use]
 pub fn is_amazon_ads_like_host(host: &str) -> bool {
     let normalized = host.trim_end_matches('.').to_ascii_lowercase();
     if AMAZON_ADS_MCP_HOSTS.contains(&normalized.as_str()) {
         return true;
     }
-    let Some((first_label, rest)) = normalized.split_once('.') else {
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() < 3 {
+        return false;
+    }
+    let Some(amazon_idx) = labels
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(idx, lbl)| **lbl == "amazon" && *idx > 0 && *idx + 1 < labels.len())
+        .map(|(idx, _)| idx)
+    else {
         return false;
     };
-    let is_ads_prefix = first_label == "advertising-ai"
-        || first_label.starts_with("advertising-ai-")
-        || first_label == "advertising-api"
-        || first_label.starts_with("advertising-api-");
-    let is_amazon_domain = rest == "amazon.com" || rest.starts_with("amazon.");
-    is_ads_prefix && is_amazon_domain
+    labels[..amazon_idx].iter().any(|lbl| {
+        *lbl == "advertising-ai"
+            || lbl.starts_with("advertising-ai-")
+            || *lbl == "advertising-api"
+            || lbl.starts_with("advertising-api-")
+            || *lbl == "advertising"
+            || *lbl == "ads"
+    })
 }
 
 // ---------------------------------------------------------------------------
