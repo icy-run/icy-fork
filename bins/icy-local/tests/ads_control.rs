@@ -2145,3 +2145,182 @@ async fn review_usb_approve_rejects_spoofed_display_fields_disagreeing_with_cano
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn review_single_key_policy_reload_rejects_stale_base_bundle_toctou() {
+    struct AlwaysPassFixedVerifier;
+    #[async_trait]
+    impl PolicyTierVerifier for AlwaysPassFixedVerifier {
+        async fn verify_candidate_policy(
+            &self,
+            _tier: PolicyTier,
+            candidate_src: &str,
+        ) -> Result<String, PolicyError> {
+            Ok(sha256_hex(candidate_src.as_bytes()))
+        }
+    }
+
+    struct PausingTighteningProver {
+        pause_on_marker: &'static str,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl icy_local::ads::control::PolicyTighteningProver for PausingTighteningProver {
+        async fn is_proven_tightening(
+            &self,
+            _schema: &cedar_policy::Schema,
+            _current_src: &str,
+            candidate_src: &str,
+        ) -> bool {
+            if candidate_src.contains(self.pause_on_marker) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            true
+        }
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let store = SqliteStore::open_in_memory().await.expect("sqlite");
+    let ctrl_store = SqliteControlStore::new(store.clone());
+    let device = DeviceKeyPair::generate("dev-toctou");
+    let cred_sealer = HmacCredentialSealer::from_device_key(&device);
+    let alice = SoftwareHardwareKey::new(91, b"cred-toctou-alice", "alice", false);
+    let rec = alice.to_sealed_record(&cred_sealer);
+    store.insert_fido2_credential(&rec).await.expect("seed key");
+
+    let verifier = AlwaysPassFixedVerifier;
+    let policy_mgr = Arc::new(
+        AdsPolicyManager::load_from_dir(
+            dir.path().join("policies"),
+            icy_local::ads::control::EMBEDDED_AMAZON_ADS_SCHEMA_SRC.to_owned(),
+            EMBEDDED_AUTO_POLICY_SRC.to_owned(),
+            icy_local::ads::control::EMBEDDED_STAGE_POLICY_SRC.to_owned(),
+            PolicyDiskSealer::from_device_key(&device),
+            &verifier,
+        )
+        .await,
+    );
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let prover = PausingTighteningProver {
+        pause_on_marker: "delta_bps <= 1800",
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    };
+
+    let now = Utc::now();
+    // P1 tightens P0 (2000 -> 1800); P2 tightens P0 further (2000 -> 1200).
+    let p1_src =
+        EMBEDDED_AUTO_POLICY_SRC.replace("context.delta_bps <= 2000", "context.delta_bps <= 1800");
+    let p2_src =
+        EMBEDDED_AUTO_POLICY_SRC.replace("context.delta_bps <= 2000", "context.delta_bps <= 1200");
+
+    let plane = AdsControlPlane::new(
+        &ctrl_store,
+        &TestFido2Verifier,
+        &cred_sealer,
+        &verifier,
+        &policy_mgr,
+    )
+    .with_tightening_prover(&prover);
+
+    let n1 = plane
+        .issue_policy_reload_nonce("alice", PolicyTier::Auto, now)
+        .await
+        .expect("nonce 1");
+    let n2 = plane
+        .issue_policy_reload_nonce("alice", PolicyTier::Auto, now + Duration::seconds(1))
+        .await
+        .expect("nonce 2");
+
+    let n1_bytes: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&n1.nonce_b64url)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let n2_bytes: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&n2.nonce_b64url)
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    let d1 = compute_policy_reload_signing_digest(
+        PolicyTier::Auto,
+        &sha256_32(p1_src.as_bytes()),
+        &n1_bytes,
+    );
+    let d2 = compute_policy_reload_signing_digest(
+        PolicyTier::Auto,
+        &sha256_32(p2_src.as_bytes()),
+        &n2_bytes,
+    );
+
+    let req1 = ReloadPolicyControlRequest {
+        tier: PolicyTier::Auto,
+        policy_src: p1_src.clone(),
+        nonce_b64url: n1.nonce_b64url.clone(),
+        approver_id: Some("alice".to_owned()),
+        proof: alice.make_ctap2_control_proof(&d1),
+    };
+    let req2 = ReloadPolicyControlRequest {
+        tier: PolicyTier::Auto,
+        policy_src: p2_src.clone(),
+        nonce_b64url: n2.nonce_b64url.clone(),
+        approver_id: Some("alice".to_owned()),
+        proof: alice.make_ctap2_control_proof(&d2),
+    };
+
+    let (r1, r2) = tokio::join!(plane.reload_policy(&req1, None, now), async {
+        // Wait until req1 has read P0 and entered its tightening proof!
+        entered.notified().await;
+        let res = plane
+            .reload_policy(&req2, None, now + Duration::seconds(1))
+            .await;
+        release.notify_one();
+        res
+    });
+
+    r2.expect("stricter P2 reload must succeed");
+    let err1 = r1.expect_err("stale P1 reload proven against P0 MUST fail once P2 is active");
+    assert_eq!(
+        err1.status_code(),
+        StatusCode::CONFLICT,
+        "expected 409 Conflict: {err1}"
+    );
+    assert!(
+        policy_mgr
+            .current_bundle()
+            .unwrap()
+            .auto_src
+            .contains("delta_bps <= 1200"),
+        "active policy MUST remain stricter P2 (<= 1200), not overwritten by looser P1"
+    );
+}
+
+#[test]
+fn review_hmac_credential_sealer_matches_credential_seal_key() {
+    let device = DeviceKeyPair::generate("dev-seal-unify");
+    let ctrl_sealer = HmacCredentialSealer::from_device_key(&device);
+    let passkey_sealer = icy_local::ads::passkey::CredentialSealKey::from_device_key(&device);
+    let s1 = ctrl_sealer.seal_fields(
+        "cred-1",
+        "alice",
+        "aaguid-1",
+        "04abcd",
+        "2026-01-01T00:00:00Z",
+    );
+    let s2 = passkey_sealer.seal_fields(
+        "cred-1",
+        "alice",
+        "aaguid-1",
+        "04abcd",
+        "2026-01-01T00:00:00Z",
+    );
+    assert_eq!(
+        s1, s2,
+        "HmacCredentialSealer::from_device_key and CredentialSealKey::from_device_key must derive the identical seal"
+    );
+}

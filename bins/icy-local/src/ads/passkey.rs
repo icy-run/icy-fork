@@ -123,6 +123,12 @@ impl CredentialSealKey {
         Self(bytes)
     }
 
+    /// Borrows the raw 32-byte derived sealing key for internal cross-module consistency.
+    #[must_use]
+    pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// Computes the lowercase 64-char hex HMAC-SHA256 seal over the immutable identity fields of a
     /// `fido2_credentials` row.
     #[must_use]

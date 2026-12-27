@@ -45,7 +45,7 @@ use serde_json::json;
 use crate::ads::changes::{
     AttestKeyCandidateFinishBody, AttestKeyCandidateStartBody, CancelChangeBody, ConfirmChangeBody,
     ConfirmedGovernanceOutcome, IssueChangeNonceBody, ProposeChangeBody,
-    validate_ads_tcp_host_headers,
+    validate_ads_tcp_request_host,
 };
 use crate::ads::control::{ReloadPolicyControlRequest, UnfreezeControlRequest};
 use crate::ads::passkey::{EnrolmentFinishRequest, RevokeKeyRequest, approval_page_response};
@@ -107,7 +107,8 @@ async fn ads_tcp_host_guard_middleware(
 ) -> Response {
     if req.extensions().get::<ConnectInfo<SocketAddr>>().is_some()
         && let Some(ads) = state.gateway.ads_service()
-        && let Err(err) = validate_ads_tcp_host_headers(req.headers(), ads.bound_tcp_port())
+        && let Err(err) =
+            validate_ads_tcp_request_host(req.headers(), req.uri(), ads.bound_tcp_port())
     {
         tracing::warn!(error = %err, "rejected Amazon Ads TCP request with forbidden Host header");
         return (

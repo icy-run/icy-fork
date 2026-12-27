@@ -55,10 +55,11 @@ use zeroize::Zeroizing;
 use crate::ads::config_limits::{
     ConfigLooseningDiff, canonical_config_snapshot, reconcile_amazon_ads_config,
 };
+use crate::ads::context::FileRetailContextSource;
 use crate::ads::control::{ActiveAdsPolicyBundle, AdsPolicyManager, PolicyProofRecord};
 use crate::ads::passkey::{
     BrowserAssertionOptions, CredentialSealKey, EnrolmentStartResponse, HardwareAssertionProof,
-    PasskeyManager, PasskeyStore, VerifiedHardwareApproval,
+    PasskeyManager, PasskeyStore, SecurityKeyTrustConfig, VerifiedHardwareApproval,
 };
 use crate::keys::DeviceKeyPair;
 
@@ -150,6 +151,31 @@ pub fn validate_ads_tcp_host_headers(
         .to_str()
         .map_err(|_| HostCheckError::InvalidEncoding)?;
     validate_ads_tcp_host_value(raw, bound_port)
+}
+
+/// Validates BOTH the `Host` header AND any absolute-form request URI authority on a TCP request
+/// to `/ads` or `/v1/ads/*` against `bound_port`.
+pub fn validate_ads_tcp_request_host(
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    bound_port: u16,
+) -> Result<(), HostCheckError> {
+    validate_ads_tcp_host_headers(headers, bound_port)?;
+    if let Some(authority) = uri.authority() {
+        let auth_str = authority.as_str();
+        validate_ads_tcp_host_value(auth_str, bound_port)?;
+        let host_raw = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .ok_or(HostCheckError::MissingHost)?;
+        if !auth_str.eq_ignore_ascii_case(host_raw) {
+            return Err(HostCheckError::ForbiddenHost {
+                host: auth_str.chars().take(64).collect(),
+                bound_port,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Validates one raw `Host` header string against `bound_port`.
@@ -1627,6 +1653,17 @@ impl AdsChangeManager {
                             "target hardware key failed external seal verification".to_owned(),
                         ));
                     }
+                    let active_count = self
+                        .store
+                        .count_active_fido2_credentials()
+                        .await
+                        .map_err(|e| GovernanceError::Storage(e.to_string()))?;
+                    if active_count <= 1 {
+                        return Err(GovernanceError::Forbidden(
+                            "cannot revoke the last remaining active hardware security key; enroll a replacement key first"
+                                .to_owned(),
+                        ));
+                    }
                     let payload = GovernanceProposalPayload::KeyRevoke {
                         credential_id_b64url: target.credential_id_b64url,
                         target_approver_id: target.approver_id,
@@ -1638,22 +1675,9 @@ impl AdsChangeManager {
                     policy_src,
                     proof,
                 } => {
-                    // Fixed safety proofs (BRIEF.md point 10) ALWAYS apply, even to two people.
-                    let verified_sha = self
-                        .policy_verifier
-                        .verify_candidate_policy(tier, &policy_src)
-                        .await
-                        .map_err(|e| {
-                            GovernanceError::BadRequest(format!(
-                                "candidate policy failed fixed safety verification: {e}"
-                            ))
-                        })?;
+                    // Build payload hash first so Proof #1 is verified BEFORE invoking cvc5
+                    // (prevents unauthenticated loopback callers from triggering solver DoS).
                     let actual_sha = sha256_hex(policy_src.as_bytes());
-                    if verified_sha != actual_sha {
-                        return Err(GovernanceError::BadRequest(
-                            "policy verifier returned mismatched SHA-256".to_owned(),
-                        ));
-                    }
                     let payload = GovernanceProposalPayload::PolicyReload {
                         tier,
                         policy_src_sha256: actual_sha,
@@ -1696,6 +1720,31 @@ impl AdsChangeManager {
                 now,
             )
             .await?;
+
+        // Run expensive fixed cvc5 safety proofs ONLY after Proof #1 authenticates an enrolled key.
+        if let GovernanceProposalPayload::PolicyReload {
+            tier,
+            ref policy_src_sha256,
+        } = payload
+        {
+            let policy_src = apply_payload_json.as_deref().ok_or_else(|| {
+                GovernanceError::Internal("policy_reload proposal missing policy_src".to_owned())
+            })?;
+            let verified_sha = self
+                .policy_verifier
+                .verify_candidate_policy(tier, policy_src)
+                .await
+                .map_err(|e| {
+                    GovernanceError::BadRequest(format!(
+                        "candidate policy failed fixed safety verification: {e}"
+                    ))
+                })?;
+            if verified_sha != *policy_src_sha256 {
+                return Err(GovernanceError::BadRequest(
+                    "policy verifier returned mismatched SHA-256".to_owned(),
+                ));
+            }
+        }
 
         // Re-check distinct people count after Proof #1 to choose approval mode accurately.
         let current_people = self.active_distinct_people().await?;
@@ -1849,6 +1898,34 @@ impl AdsChangeManager {
         proof: ChangeAuthProof,
         now: DateTime<Utc>,
     ) -> Result<ConfirmedGovernanceOutcome, GovernanceError> {
+        self.confirm_change_with_config_checks(
+            passkey,
+            passkey_store,
+            configured_config,
+            change_id,
+            proof,
+            now,
+            true,
+            true,
+        )
+        .await
+    }
+
+    /// Confirms (Proof #2) and atomically applies a `PENDING` governance change, optionally
+    /// pre-validating runtime `security_keys` trust CA PEM and retail context file configuration
+    /// before committing `ConfigAccept` to SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn confirm_change_with_config_checks<S: PasskeyStore>(
+        &self,
+        passkey: &PasskeyManager,
+        passkey_store: &S,
+        configured_config: &AmazonAdsConfig,
+        change_id: &str,
+        proof: ChangeAuthProof,
+        now: DateTime<Utc>,
+        validate_trust: bool,
+        validate_retail_context: bool,
+    ) -> Result<ConfirmedGovernanceOutcome, GovernanceError> {
         let row = self
             .store
             .get_governance_change(change_id)
@@ -1973,6 +2050,25 @@ impl AdsChangeManager {
                     return Err(GovernanceError::Forbidden(
                         "stored config snapshot disagrees with signed hash".to_owned(),
                     ));
+                }
+                if validate_retail_context {
+                    FileRetailContextSource::from_config(configured_config).map_err(|e| {
+                        GovernanceError::BadRequest(format!(
+                            "candidate icy.toml retail context configuration is invalid: {e}"
+                        ))
+                    })?;
+                }
+                if validate_trust {
+                    configured_config
+                        .security_keys
+                        .as_ref()
+                        .map(SecurityKeyTrustConfig::from_config)
+                        .transpose()
+                        .map_err(|e| {
+                            GovernanceError::BadRequest(format!(
+                                "candidate icy.toml security_keys configuration is invalid: {e}"
+                            ))
+                        })?;
                 }
                 let accepted_by = if verified.approver_id == row.initiator_approver_id {
                     format!("change:{}:timelock:{}", row.change_id, verified.approver_id)
@@ -2133,9 +2229,21 @@ impl AdsChangeManager {
                     GovernanceProposalPayload::KeyRevoke {
                         credential_id_b64url,
                         ..
-                    } => Ok(GovernanceApplyEffect::RevokeCredential {
-                        credential_id_b64url: credential_id_b64url.clone(),
-                    }),
+                    } => {
+                        let remaining_active = active_creds
+                            .iter()
+                            .filter(|c| c.credential_id_b64url != *credential_id_b64url)
+                            .count();
+                        if remaining_active == 0 {
+                            return Err(
+                                "cannot revoke the last remaining active hardware security key; enroll a replacement key first"
+                                    .to_owned(),
+                            );
+                        }
+                        Ok(GovernanceApplyEffect::RevokeCredential {
+                            credential_id_b64url: credential_id_b64url.clone(),
+                        })
+                    }
                     GovernanceProposalPayload::ConfigAccept { .. } => {
                         let baseline = baseline_for_tx.ok_or_else(|| {
                             "missing prepared config baseline".to_owned()

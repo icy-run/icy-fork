@@ -2591,6 +2591,20 @@ pinned_profile_id = "123"
         );
         let (dup_status, _) = send_raw_http_tcp(addr, &dup_req).await;
         assert_eq!(dup_status, 403, "duplicate Host must fail on {path}");
+
+        // Absolute-form URI with evil authority even when Host header is localhost:<port> -> 403!
+        let abs_req = format!(
+            "{method} http://evil.example:{port}{path} HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {TEST_ADMIN_TOKEN}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (abs_status, abs_body) = send_raw_http_tcp(addr, &abs_req).await;
+        assert_eq!(
+            abs_status, 403,
+            "mismatched absolute-form URI authority must fail on {path}: {abs_body}"
+        );
+        assert!(
+            abs_body.contains("ICY_ADS_FORBIDDEN_HOST"),
+            "expected ICY_ADS_FORBIDDEN_HOST on absolute-form URI {path}: {abs_body}"
+        );
     }
 
     // 2. Valid Host headers (localhost:<port>, 127.0.0.1:<port>, [::1]:<port>) succeed!
@@ -2820,4 +2834,281 @@ pinned_profile_id = "123"
 
     let _ = tx.send(());
     let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn review_governance_proof_before_cvc5_refuses_zero_keys_and_prevalidates_config() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingPolicyVerifier {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl PolicyTierVerifier for CountingPolicyVerifier {
+        async fn verify_candidate_policy(
+            &self,
+            _tier: PolicyTier,
+            candidate_src: &str,
+        ) -> Result<String, PolicyError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(sha256_hex(candidate_src.as_bytes()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new(0x55);
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, &ca.root_pem).unwrap();
+    let cfg = base_ads_config(&ca_path);
+
+    let store = SqliteStore::open_in_memory().await.unwrap();
+    let device = DeviceKeyPair::generate("dev-f07-gov");
+    let verifier_calls = Arc::new(AtomicUsize::new(0));
+    let counting_verifier = Arc::new(CountingPolicyVerifier {
+        calls: Arc::clone(&verifier_calls),
+    });
+
+    let ads = start_service(
+        dir.path(),
+        store.clone(),
+        &device,
+        cfg.clone(),
+        Arc::new(MockAdsClient::new(10_000, 100)),
+        Some(Arc::new(RecordingAlertSink::default())),
+        Some(counting_verifier),
+    )
+    .await;
+
+    let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let alice = TestHwKey::new("alice", "cred-f07-alice", 51);
+    alice.seed_in_db(&store, &ads, t0).await;
+
+    // 1. Proposing PolicyReload with a bogus nonce/proof MUST NOT invoke cvc5 / PolicyTierVerifier!
+    verifier_calls.store(0, Ordering::SeqCst);
+    let bogus_err = ads
+        .propose_governance_change_at(
+            ProposeChangeBody::PolicyReload {
+                tier: PolicyTier::Auto,
+                policy_src: EMBEDDED_AUTO_POLICY_SRC.to_owned(),
+                proof: ChangeAuthProof::Ctap2 {
+                    credential_id_b64url: alice.cred_id_b64url.clone(),
+                    authenticator_data_b64url: URL_SAFE_NO_PAD.encode([0u8; 37]),
+                    signature_b64url: URL_SAFE_NO_PAD.encode([0u8; 64]),
+                    nonce_b64url: URL_SAFE_NO_PAD.encode([0xAA; 32]),
+                },
+            },
+            t0,
+        )
+        .await
+        .expect_err("bogus proof must fail");
+    assert_eq!(bogus_err.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        verifier_calls.load(Ordering::SeqCst),
+        0,
+        "invalid proof on PolicyReload proposal must NEVER invoke policy verifier / cvc5"
+    );
+
+    // 2. Revoking the sole remaining active hardware key MUST be refused (cannot drop to 0 keys).
+    let revoke_sole = GovernanceProposalPayload::KeyRevoke {
+        credential_id_b64url: alice.cred_id_b64url.clone(),
+        target_approver_id: "alice".to_owned(),
+    };
+    let (_, rev_sole_hash, _) = compute_proposal_jcs_and_hash(&revoke_sole).unwrap();
+    let n_sole = issue_change_nonce(
+        &ads,
+        ChangeNoncePurpose::ChangeApprove,
+        &rev_sole_hash,
+        None,
+        "alice",
+        t0,
+    )
+    .await;
+    let sole_err = ads
+        .propose_governance_change_at(
+            ProposeChangeBody::KeyRevoke {
+                credential_id_b64url: alice.cred_id_b64url.clone(),
+                use_timelock: false,
+                proof: alice.sign_change_approve(&rev_sole_hash, &n_sole),
+            },
+            t0,
+        )
+        .await
+        .expect_err("must refuse proposing revocation of sole remaining hardware key");
+    assert!(
+        matches!(
+            sole_err.status,
+            StatusCode::FORBIDDEN | StatusCode::CONFLICT
+        ),
+        "unexpected status: {sole_err:?}"
+    );
+
+    // Also test the race: 2 keys exist (alice + bob), both revocations are proposed concurrently;
+    // confirming bob's revocation succeeds (leaving 1 key: alice), then confirming alice's
+    // revocation MUST be refused inside BEGIN IMMEDIATE so active keys never reach 0!
+    let bob = TestHwKey::new("bob", "cred-f07-bob", 52);
+    bob.seed_in_db(&store, &ads, t0).await;
+
+    let rev_bob = GovernanceProposalPayload::KeyRevoke {
+        credential_id_b64url: bob.cred_id_b64url.clone(),
+        target_approver_id: "bob".to_owned(),
+    };
+    let (_, rev_bob_hash, _) = compute_proposal_jcs_and_hash(&rev_bob).unwrap();
+    let nb1 = issue_change_nonce(
+        &ads,
+        ChangeNoncePurpose::ChangeApprove,
+        &rev_bob_hash,
+        None,
+        "alice",
+        t0,
+    )
+    .await;
+    let chg_bob = ads
+        .propose_governance_change_at(
+            ProposeChangeBody::KeyRevoke {
+                credential_id_b64url: bob.cred_id_b64url.clone(),
+                use_timelock: false,
+                proof: alice.sign_change_approve(&rev_bob_hash, &nb1),
+            },
+            t0,
+        )
+        .await
+        .expect("propose bob revoke while 2 keys exist");
+
+    let na1 = issue_change_nonce(
+        &ads,
+        ChangeNoncePurpose::ChangeApprove,
+        &rev_sole_hash,
+        None,
+        "alice",
+        t0,
+    )
+    .await;
+    let chg_alice = ads
+        .propose_governance_change_at(
+            ProposeChangeBody::KeyRevoke {
+                credential_id_b64url: alice.cred_id_b64url.clone(),
+                use_timelock: true,
+                proof: alice.sign_change_approve(&rev_sole_hash, &na1),
+            },
+            t0,
+        )
+        .await
+        .expect("propose alice revoke while 2 keys exist");
+
+    // Bob co-signs his own revocation -> 1 key left (alice).
+    let nb2 = issue_change_nonce(
+        &ads,
+        ChangeNoncePurpose::ChangeApprove,
+        &rev_bob_hash,
+        None,
+        "bob",
+        t0 + Duration::seconds(5),
+    )
+    .await;
+    ads.confirm_governance_change_at(
+        &chg_bob.change_id,
+        ConfirmChangeBody {
+            proof: bob.sign_change_approve(&rev_bob_hash, &nb2),
+        },
+        t0 + Duration::seconds(5),
+    )
+    .await
+    .expect("bob revoked cleanly leaving alice");
+
+    // 24h later, Alice tries to confirm revoking herself (the last remaining key) -> MUST FAIL!
+    let t_24h = t0 + Duration::hours(24) + Duration::seconds(10);
+    let na2 = issue_change_nonce(
+        &ads,
+        ChangeNoncePurpose::ChangeApprove,
+        &rev_sole_hash,
+        None,
+        "alice",
+        t_24h,
+    )
+    .await;
+    let last_err = ads
+        .confirm_governance_change_at(
+            &chg_alice.change_id,
+            ConfirmChangeBody {
+                proof: alice.sign_change_approve(&rev_sole_hash, &na2),
+            },
+            t_24h,
+        )
+        .await
+        .expect_err("confirming revocation of last remaining active key MUST be refused");
+    assert_eq!(last_err.status, StatusCode::FORBIDDEN);
+    assert_eq!(store.count_active_fido2_credentials().await.unwrap(), 1);
+
+    // 3. ConfigAccept with an invalid/unreadable attestation CA PEM MUST fail BEFORE committing
+    //    ads_config_baseline or marking the governance change APPLIED!
+    drop(ads);
+    let bad_ca_path = dir.path().join("corrupt-ca.pem");
+    std::fs::write(&bad_ca_path, b"NOT A VALID PEM CERTIFICATE").unwrap();
+    let mut bad_cfg = cfg.clone();
+    bad_cfg.security_keys.as_mut().unwrap().attestation_ca_file = bad_ca_path;
+    let ads_bad = start_service(
+        dir.path(),
+        store.clone(),
+        &device,
+        bad_cfg,
+        Arc::new(MockAdsClient::new(10_000, 100)),
+        Some(Arc::new(RecordingAlertSink::default())),
+        Some(Arc::new(AlwaysAllowFixedVerifier)),
+    )
+    .await;
+    let st_bad = ads_bad.config_baseline_status();
+    let n_cfg1 = issue_change_nonce(
+        &ads_bad,
+        ChangeNoncePurpose::ChangeApprove,
+        &st_bad.candidate_proposal_hash_hex,
+        None,
+        "alice",
+        t_24h,
+    )
+    .await;
+    let chg_cfg = ads_bad
+        .propose_governance_change_at(
+            ProposeChangeBody::ConfigAccept {
+                config_snapshot_sha256: st_bad.candidate_snapshot_sha256.clone(),
+                proof: alice.sign_change_approve(&st_bad.candidate_proposal_hash_hex, &n_cfg1),
+            },
+            t_24h,
+        )
+        .await
+        .expect("propose config accept");
+
+    let t_48h = t_24h + Duration::hours(24) + Duration::seconds(10);
+    let n_cfg2 = issue_change_nonce(
+        &ads_bad,
+        ChangeNoncePurpose::ChangeApprove,
+        &st_bad.candidate_proposal_hash_hex,
+        None,
+        "alice",
+        t_48h,
+    )
+    .await;
+    let bad_cfg_err = ads_bad
+        .confirm_governance_change_at(
+            &chg_cfg.change_id,
+            ConfirmChangeBody {
+                proof: alice.sign_change_approve(&st_bad.candidate_proposal_hash_hex, &n_cfg2),
+            },
+            t_48h,
+        )
+        .await
+        .expect_err("ConfigAccept with corrupt CA PEM must fail before committing baseline");
+    assert!(
+        bad_cfg_err.status.is_client_error(),
+        "expected 4xx validation error, got {bad_cfg_err:?}"
+    );
+    let row_after = store
+        .get_governance_change(&chg_cfg.change_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_after.status,
+        GovernanceChangeStatus::Pending,
+        "failed ConfigAccept validation MUST leave governance change PENDING, never APPLIED"
+    );
 }

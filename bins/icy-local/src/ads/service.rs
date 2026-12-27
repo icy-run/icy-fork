@@ -817,6 +817,7 @@ impl AdsApiError {
             ControlError::TotpForbidden => "ICY_ADS_TOTP_FORBIDDEN",
             ControlError::PolicyRejected(_) => "ICY_ADS_POLICY_REJECTED",
             ControlError::TwoPeopleRequired(_) => "ICY_ADS_TWO_PEOPLE_REQUIRED",
+            ControlError::Conflict(_) => "ICY_ADS_POLICY_CONFLICT",
             ControlError::PolicyDeniedOnStartup(_) => "ICY_ADS_POLICY_STARTUP_DENIED",
             ControlError::InvalidOrExpiredNonce => "ICY_ADS_INVALID_NONCE",
             ControlError::SignCountRejected => "ICY_ADS_SIGN_COUNT_REJECTED",
@@ -3772,13 +3773,15 @@ impl AdsService {
         let passkey = self.passkey_manager();
         let outcome = self
             .changes
-            .confirm_change(
+            .confirm_change_with_config_checks(
                 &passkey,
                 &passkey_store,
                 &self.config,
                 change_id,
                 body.proof,
                 now,
+                !self.has_custom_trust,
+                !self.has_custom_retail_context,
             )
             .await
             .map_err(AdsApiError::from_governance)?;

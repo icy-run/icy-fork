@@ -42,12 +42,11 @@ use hmac::{Hmac, KeyInit, Mac};
 use icy_config::verify_bounded_by_floor;
 use icy_guard::policy::Cvc5PolicyTierVerifier;
 use icy_guard::{
-    CEDAR_VERSION, DEFAULT_NONCE_TTL_SECS, DOMAIN_ADS_CREDENTIAL_SEAL, FIDO2_RP_ID,
-    Fido2AssertionInput, Fido2AssertionVerifier, Fido2CredentialRecord, Fido2Error, Fido2Transport,
-    IssuedNonceRecord, NoncePurpose, PolicyBundleMetadata, PolicyError, PolicyTier,
-    PolicyTierVerifier, RuntimeFreezeState, compute_credential_seal_digest,
-    compute_policy_bundle_sha256, compute_policy_reload_signing_digest,
-    compute_unfreeze_signing_digest, sha256_32, sha256_hex,
+    CEDAR_VERSION, DEFAULT_NONCE_TTL_SECS, FIDO2_RP_ID, Fido2AssertionInput,
+    Fido2AssertionVerifier, Fido2CredentialRecord, Fido2Error, Fido2Transport, IssuedNonceRecord,
+    NoncePurpose, PolicyBundleMetadata, PolicyError, PolicyTier, PolicyTierVerifier,
+    RuntimeFreezeState, compute_credential_seal_digest, compute_policy_bundle_sha256,
+    compute_policy_reload_signing_digest, compute_unfreeze_signing_digest, sha256_32, sha256_hex,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -126,6 +125,9 @@ pub enum ControlError {
     /// requires two different people (or a 24-hour wait when only one person is enrolled).
     #[error("two-person governance approval required: {0}")]
     TwoPeopleRequired(String),
+    /// Active policy bundle changed concurrently while this reload was being proven.
+    #[error("concurrent policy reload conflict: {0}")]
+    Conflict(String),
     /// Persisted policy on disk failed startup integrity or proof checks; Ads writes are denied.
     #[error("Amazon Ads writes denied because persisted policy verification failed: {0}")]
     PolicyDeniedOnStartup(String),
@@ -149,6 +151,7 @@ impl ControlError {
                 | Fido2Error::SyncedPasskeyRejected
                 | Fido2Error::SignCountCloneDetected { .. },
             ) => http::StatusCode::FORBIDDEN,
+            Self::Conflict(_) => http::StatusCode::CONFLICT,
             Self::BadRequest(_) | Self::PolicyRejected(_) => http::StatusCode::BAD_REQUEST,
             Self::UnregisteredOrRevokedKey
             | Self::CredentialSealInvalid
@@ -239,11 +242,12 @@ impl HmacCredentialSealer {
         }
     }
 
-    /// Derives a dedicated credential-sealing key from the local `0600` [`DeviceKeyPair`].
+    /// Derives a dedicated credential-sealing key from the local `0600` [`DeviceKeyPair`],
+    /// matching [`crate::ads::passkey::CredentialSealKey::from_device_key`] bit-for-bit.
     #[must_use]
     pub fn from_device_key(device: &DeviceKeyPair) -> Self {
-        let derived = hmac_sha256_32(&device.signing_key().to_bytes(), DOMAIN_ADS_CREDENTIAL_SEAL);
-        Self::from_key_bytes(derived)
+        let unified = crate::ads::passkey::CredentialSealKey::from_device_key(device);
+        Self::from_key_bytes(*unified.as_bytes())
     }
 
     /// Computes the lowercase hex HMAC-SHA256 seal for the immutable fields of a credential row.
@@ -813,18 +817,23 @@ impl AdsPolicyManager {
         policy_src_sha256: String,
         proof: PolicyProofRecord,
     ) -> Result<Arc<ActiveAdsPolicyBundle>, ControlError> {
-        self.persist_and_swap(tier, policy_src, policy_src_sha256, proof)
+        self.persist_and_swap(tier, policy_src, policy_src_sha256, proof, None)
             .await
     }
 
     /// Atomically persists a verified policy tier to disk (`0600` + fsync + rename) and swaps
     /// the single immutable [`ActiveAdsPolicyBundle`] in memory.
+    ///
+    /// When `expected_base_bundle_sha256` is `Some`, fails closed with [`ControlError::Conflict`]
+    /// if another reload changed the active bundle before `reload_lock` was acquired (preventing
+    /// a single-key tightening proven against an older bundle from overwriting a stricter one).
     async fn persist_and_swap(
         &self,
         tier: PolicyTier,
         policy_src: String,
         policy_src_sha256: String,
         mut proof: PolicyProofRecord,
+        expected_base_bundle_sha256: Option<&str>,
     ) -> Result<Arc<ActiveAdsPolicyBundle>, ControlError> {
         let _serial = self.reload_lock.lock().await;
 
@@ -833,10 +842,20 @@ impl AdsPolicyManager {
                 ControlError::PolicyDeniedOnStartup("policy state lock poisoned".to_owned())
             })?;
             match &*guard {
-                AdsPolicyState::Active(current) => match tier {
-                    PolicyTier::Auto => (policy_src.clone(), current.stage_src.clone()),
-                    PolicyTier::Stage => (current.auto_src.clone(), policy_src.clone()),
-                },
+                AdsPolicyState::Active(current) => {
+                    if let Some(expected_base) = expected_base_bundle_sha256
+                        && current.metadata.policy_bundle_sha256 != expected_base
+                    {
+                        return Err(ControlError::Conflict(
+                            "active policy bundle changed while proving tightening; retry against the current policy"
+                                .to_owned(),
+                        ));
+                    }
+                    match tier {
+                        PolicyTier::Auto => (policy_src.clone(), current.stage_src.clone()),
+                        PolicyTier::Stage => (current.auto_src.clone(), policy_src.clone()),
+                    }
+                }
                 AdsPolicyState::DeniedOnError { reason } => {
                     return Err(ControlError::PolicyDeniedOnStartup(reason.clone()));
                 }
@@ -1486,6 +1505,7 @@ impl<'a, S: ControlPlaneStore + ?Sized> AdsControlPlane<'a, S> {
                 req.policy_src.clone(),
                 policy_src_sha256.clone(),
                 proof_record,
+                Some(current_bundle.metadata.policy_bundle_sha256.as_str()),
             )
             .await?;
 
