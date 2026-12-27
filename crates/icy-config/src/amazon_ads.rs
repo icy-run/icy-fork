@@ -6,7 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use icy_guard::{
-    AdsAccountLimits, MAX_SAFE_MONEY_CENTS, is_amazon_ads_host, is_amazon_ads_like_host,
+    AdsAccountLimits, DEFAULT_MAX_ACCOUNT_BID_INCREASES_24H as GUARD_DEFAULT_BID_INCREASES_24H,
+    MAX_SAFE_JCS_INT, MAX_SAFE_MONEY_CENTS, is_amazon_ads_host, is_amazon_ads_like_host,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,13 @@ pub const MAX_ADS_CONTEXT_MAX_AGE_SECS: u64 = 7 * 86_400;
 
 /// Upper bound on `stage_ttl_secs` (7 days).
 pub const MAX_ADS_STAGE_TTL_SECS: u64 = 7 * 86_400;
+
+/// Default maximum number of target bid increases across one account in any 24-hour window.
+pub const DEFAULT_MAX_ACCOUNT_BID_INCREASES_24H: i64 = GUARD_DEFAULT_BID_INCREASES_24H;
+
+const fn default_max_account_bid_increases_24h() -> i64 {
+    DEFAULT_MAX_ACCOUNT_BID_INCREASES_24H
+}
 
 static ADS_GROUP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$").expect("valid ads group regex"));
@@ -91,6 +99,13 @@ pub struct AmazonAdsAccountConfig {
     pub max_daily_budget_cents: i64,
     /// Maximum target CPC bid in integer cents (strictly positive).
     pub max_cpc_cents: i64,
+    /// Whole-account 24-hour cumulative budget increase cap in cents.
+    /// No default: until set, every budget or bid increase is refused while decreases still work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_account_budget_increase_24h_cents: Option<i64>,
+    /// Whole-account 24-hour maximum count of target bid increases (default 20).
+    #[serde(default = "default_max_account_bid_increases_24h")]
+    pub max_account_bid_increases_24h: i64,
 }
 
 impl AmazonAdsAccountConfig {
@@ -105,6 +120,8 @@ impl AmazonAdsAccountConfig {
             min_daily_budget_cents: self.min_daily_budget_cents,
             max_daily_budget_cents: self.max_daily_budget_cents,
             max_cpc_cents: self.max_cpc_cents,
+            max_account_budget_increase_24h_cents: self.max_account_budget_increase_24h_cents,
+            max_account_bid_increases_24h: self.max_account_bid_increases_24h,
         }
     }
 }
@@ -304,6 +321,20 @@ impl AmazonAdsConfig {
             if account.max_cpc_cents <= 0 || account.max_cpc_cents > MAX_SAFE_MONEY_CENTS {
                 return Err(ConfigError::Validation(format!(
                     "amazon_ads.accounts.{handle_id}.max_cpc_cents must be within 1..={MAX_SAFE_MONEY_CENTS}"
+                )));
+            }
+            if let Some(cap) = account.max_account_budget_increase_24h_cents
+                && (cap <= 0 || cap > MAX_SAFE_MONEY_CENTS)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "amazon_ads.accounts.{handle_id}.max_account_budget_increase_24h_cents must be within 1..={MAX_SAFE_MONEY_CENTS}"
+                )));
+            }
+            if account.max_account_bid_increases_24h <= 0
+                || account.max_account_bid_increases_24h > MAX_SAFE_JCS_INT
+            {
+                return Err(ConfigError::Validation(format!(
+                    "amazon_ads.accounts.{handle_id}.max_account_bid_increases_24h must be within 1..={MAX_SAFE_JCS_INT}"
                 )));
             }
         }
@@ -554,10 +585,43 @@ pinned_profile_id = "123"
             .expect("account lookup");
         assert_eq!(handle, "acme");
         assert_eq!(acct.profile_id, "123");
+        assert_eq!(acct.max_account_budget_increase_24h_cents, None);
+        assert_eq!(acct.max_account_bid_increases_24h, 20);
         assert_eq!(
             ads.agent("ppc-bot").map(|a| a.group.as_str()),
             Some("ppc_optimizer")
         );
+    }
+
+    #[test]
+    fn validates_whole_account_24h_limits() {
+        let with_limits = VALID_ADS_TOML.replace(
+            "max_cpc_cents = 300",
+            "max_cpc_cents = 300\nmax_account_budget_increase_24h_cents = 100000\nmax_account_bid_increases_24h = 5",
+        );
+        let cfg = parse_config(&with_limits).expect("valid whole-account limits");
+        let acct = cfg
+            .amazon_ads
+            .as_ref()
+            .unwrap()
+            .account("acme")
+            .expect("acme");
+        assert_eq!(acct.max_account_budget_increase_24h_cents, Some(100_000));
+        assert_eq!(acct.max_account_bid_increases_24h, 5);
+
+        for bad_snippet in [
+            "max_cpc_cents = 300\nmax_account_budget_increase_24h_cents = 0",
+            "max_cpc_cents = 300\nmax_account_budget_increase_24h_cents = -100",
+            "max_cpc_cents = 300\nmax_account_budget_increase_24h_cents = 9007199254740992",
+            "max_cpc_cents = 300\nmax_account_bid_increases_24h = 0",
+            "max_cpc_cents = 300\nmax_account_bid_increases_24h = -5",
+        ] {
+            let toml = VALID_ADS_TOML.replace("max_cpc_cents = 300", bad_snippet);
+            assert!(
+                parse_config(&toml).is_err(),
+                "expected '{bad_snippet}' to be rejected"
+            );
+        }
     }
 
     #[test]

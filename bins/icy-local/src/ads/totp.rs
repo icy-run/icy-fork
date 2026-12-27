@@ -189,6 +189,7 @@ impl VerifiedTotpApproval {
             approver_id: self.approver_id,
             approved_at_utc: self.approved_at_utc,
             challenge_sha256: challenge_sha256.into(),
+            seen_values: None,
             fido2: None,
             totp_window_unix: Some(self.matched_window_unix),
         }

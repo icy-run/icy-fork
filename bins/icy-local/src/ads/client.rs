@@ -44,6 +44,12 @@ pub const DEFAULT_QUERY_TARGET_TOOL: &str = "campaign_management-query_target";
 /// Unprefixed fallback tool name accepted if discovered via `tools/list`.
 pub const UNPREFIXED_QUERY_TARGET_TOOL: &str = "query_target";
 
+/// Default Amazon Ads MCP tool name used for live ad-group reads (resolving ad-group-level targets).
+pub const DEFAULT_QUERY_AD_GROUP_TOOL: &str = "campaign_management-query_ad_group";
+
+/// Unprefixed fallback tool name for ad-group reads accepted if discovered via `tools/list`.
+pub const UNPREFIXED_QUERY_AD_GROUP_TOOL: &str = "query_ad_group";
+
 /// Default `adProductFilter` sequence queried for live campaign/target reads (one product per call).
 pub const DEFAULT_AD_PRODUCTS: &[&str] = &[
     "SPONSORED_PRODUCTS",
@@ -65,6 +71,7 @@ pub struct HttpAmazonAdsClient {
     ad_products: Vec<String>,
     query_campaign_tool: Option<String>,
     query_target_tool: Option<String>,
+    query_ad_group_tool: Option<String>,
 }
 
 impl fmt::Debug for HttpAmazonAdsClient {
@@ -98,6 +105,7 @@ impl HttpAmazonAdsClient {
                 .collect(),
             query_campaign_tool: None,
             query_target_tool: None,
+            query_ad_group_tool: None,
         })
     }
 
@@ -164,6 +172,7 @@ impl HttpAmazonAdsClient {
                 .collect(),
             query_campaign_tool: None,
             query_target_tool: None,
+            query_ad_group_tool: None,
         })
     }
 
@@ -202,6 +211,143 @@ impl HttpAmazonAdsClient {
         self.query_campaign_tool = Some(campaign_tool);
         self.query_target_tool = Some(target_tool);
         Ok(self)
+    }
+
+    /// Explicitly sets the MCP tool name used for `query_ad_group` reads.
+    /// Must appear in [`ALLOWED_READ_TOOLS`].
+    pub fn with_query_ad_group_tool_name(
+        mut self,
+        ad_group_tool: impl Into<String>,
+    ) -> Result<Self, GuardError> {
+        let ad_group_tool = ad_group_tool.into();
+        if !ALLOWED_READ_TOOLS.contains(&ad_group_tool.as_str()) {
+            return Err(GuardError::Config(
+                "query_ad_group tool name must be in ALLOWED_READ_TOOLS".to_owned(),
+            ));
+        }
+        self.query_ad_group_tool = Some(ad_group_tool);
+        Ok(self)
+    }
+
+    fn ordered_ad_products<'a>(&'a self, preferred: Option<&'a str>) -> Vec<&'a str> {
+        let mut out = Vec::with_capacity(self.ad_products.len());
+        if let Some(pref) = preferred {
+            out.push(pref);
+        }
+        for p in &self.ad_products {
+            if Some(p.as_str()) != preferred {
+                out.push(p.as_str());
+            }
+        }
+        out
+    }
+
+    async fn resolve_ad_group_campaign_id(
+        &self,
+        sealed_handle_id: &str,
+        upstream: &str,
+        header_profile_id: &str,
+        advertiser_account_id: &str,
+        ad_group_id: &str,
+        preferred_ad_product: Option<&str>,
+    ) -> Result<(String, String), GuardError> {
+        let tool_name = self.resolve_query_tool_name(
+            upstream,
+            self.query_ad_group_tool.as_deref(),
+            DEFAULT_QUERY_AD_GROUP_TOOL,
+            UNPREFIXED_QUERY_AD_GROUP_TOOL,
+        );
+
+        for ad_product in self.ordered_ad_products(preferred_ad_product) {
+            let args = json!({
+                "body": {
+                    "accessRequestedAccount": {
+                        "advertiserAccountId": advertiser_account_id,
+                    },
+                    "adProductFilter": {
+                        "include": [ad_product],
+                    },
+                    "adGroupIdFilter": {
+                        "include": [ad_group_id],
+                    },
+                    "maxResults": 2,
+                }
+            });
+
+            let raw = self
+                .call_raw(sealed_handle_id, upstream, &tool_name, args)
+                .await
+                .map_err(|err| map_read_transport_error(sealed_handle_id, "query_ad_group", err))?;
+
+            let payload_obj =
+                response_parser::extract_read_payload(sealed_handle_id, "query_ad_group", &raw)?;
+
+            if let Some(ad_group) = response_parser::parse_query_ad_group_payload(
+                &payload_obj,
+                ad_group_id,
+                header_profile_id,
+            )? {
+                return Ok((ad_group.campaign_id, ad_group.profile_id));
+            }
+        }
+
+        Err(GuardError::Upstream(format!(
+            "ad group '{ad_group_id}' not found for account '{sealed_handle_id}'"
+        )))
+    }
+
+    async fn fetch_campaign_bid_settings(
+        &self,
+        sealed_handle_id: &str,
+        upstream: &str,
+        header_profile_id: &str,
+        advertiser_account_id: &str,
+        campaign_id: &str,
+        preferred_ad_product: Option<&str>,
+    ) -> Result<(icy_guard::CampaignBidSettings, String), GuardError> {
+        let tool_name = self.resolve_query_tool_name(
+            upstream,
+            self.query_campaign_tool.as_deref(),
+            DEFAULT_QUERY_CAMPAIGN_TOOL,
+            UNPREFIXED_QUERY_CAMPAIGN_TOOL,
+        );
+
+        for ad_product in self.ordered_ad_products(preferred_ad_product) {
+            let args = json!({
+                "body": {
+                    "accessRequestedAccount": {
+                        "advertiserAccountId": advertiser_account_id,
+                    },
+                    "adProductFilter": {
+                        "include": [ad_product],
+                    },
+                    "campaignIdFilter": {
+                        "include": [campaign_id],
+                    },
+                    "maxResults": 2,
+                }
+            });
+
+            let raw = self
+                .call_raw(sealed_handle_id, upstream, &tool_name, args)
+                .await
+                .map_err(|err| map_read_transport_error(sealed_handle_id, "query_campaign", err))?;
+
+            let payload_obj =
+                response_parser::extract_read_payload(sealed_handle_id, "query_campaign", &raw)?;
+
+            if let Some(found) = response_parser::parse_query_campaign_bid_settings_payload(
+                &payload_obj,
+                campaign_id,
+                header_profile_id,
+            )? {
+                return Ok(found);
+            }
+        }
+
+        Err(GuardError::Upstream(format!(
+            "parent campaign '{campaign_id}' not found while reading bidSettings for account '{sealed_handle_id}'"
+        )))
     }
 
     fn resolve_account(
@@ -358,6 +504,8 @@ impl AmazonAdsClient for HttpAmazonAdsClient {
             UNPREFIXED_QUERY_TARGET_TOOL,
         );
 
+        let mut found_target = None;
+        let mut matched_product = None;
         for ad_product in &self.ad_products {
             let args = json!({
                 "body": {
@@ -382,18 +530,101 @@ impl AmazonAdsClient for HttpAmazonAdsClient {
             let payload_obj =
                 response_parser::extract_read_payload(sealed_handle_id, "query_target", &raw)?;
 
-            if let Some(bid) = response_parser::parse_query_target_payload(
+            if let Some(parsed) = response_parser::parse_query_target_payload(
                 &payload_obj,
                 target_id,
                 header_profile_id,
             )? {
-                return Ok(bid);
+                found_target = Some(parsed);
+                matched_product = Some(ad_product.clone());
+                break;
             }
         }
 
-        Err(GuardError::Upstream(format!(
-            "target '{target_id}' not found for account '{sealed_handle_id}'"
-        )))
+        let target = found_target.ok_or_else(|| {
+            GuardError::Upstream(format!(
+                "target '{target_id}' not found for account '{sealed_handle_id}'"
+            ))
+        })?;
+
+        let resolved_campaign_id = match (&target.campaign_id, &target.ad_group_id) {
+            (Some(cid), None) => cid.clone(),
+            (None, Some(ag_id)) => {
+                let (ag_campaign_id, ag_profile_id) = self
+                    .resolve_ad_group_campaign_id(
+                        sealed_handle_id,
+                        &account.upstream,
+                        header_profile_id,
+                        advertiser_account_id,
+                        ag_id,
+                        matched_product.as_deref(),
+                    )
+                    .await?;
+                if ag_profile_id != target.profile_id {
+                    return Err(GuardError::Upstream(
+                        "parent ad group profileId disagrees with target profileId".to_owned(),
+                    ));
+                }
+                ag_campaign_id
+            }
+            (Some(cid), Some(ag_id)) => {
+                let (ag_campaign_id, ag_profile_id) = self
+                    .resolve_ad_group_campaign_id(
+                        sealed_handle_id,
+                        &account.upstream,
+                        header_profile_id,
+                        advertiser_account_id,
+                        ag_id,
+                        matched_product.as_deref(),
+                    )
+                    .await?;
+                if ag_campaign_id != *cid {
+                    return Err(GuardError::Upstream(
+                        "target campaignId disagrees with parent ad group campaignId".to_owned(),
+                    ));
+                }
+                if ag_profile_id != target.profile_id {
+                    return Err(GuardError::Upstream(
+                        "parent ad group profileId disagrees with target profileId".to_owned(),
+                    ));
+                }
+                cid.clone()
+            }
+            (None, None) => {
+                return Err(GuardError::Upstream(
+                    "query_target entry missing both campaignId and adGroupId".to_owned(),
+                ));
+            }
+        };
+
+        let (bid_settings, campaign_profile_id) = self
+            .fetch_campaign_bid_settings(
+                sealed_handle_id,
+                &account.upstream,
+                header_profile_id,
+                advertiser_account_id,
+                &resolved_campaign_id,
+                matched_product.as_deref(),
+            )
+            .await?;
+        if campaign_profile_id != target.profile_id {
+            return Err(GuardError::Upstream(
+                "parent campaign profileId disagrees with target profileId".to_owned(),
+            ));
+        }
+
+        // Validate live bid with campaign bid settings fail-closed before returning.
+        let _ =
+            icy_guard::compute_highest_possible_bid_cents(target.current_bid_cents, &bid_settings)?;
+
+        Ok(LiveTargetBid {
+            target_id: target.target_id,
+            campaign_id: resolved_campaign_id,
+            ad_group_id: target.ad_group_id,
+            profile_id: target.profile_id,
+            current_bid_cents: target.current_bid_cents,
+            bid_settings: Some(bid_settings),
+        })
     }
 
     async fn invoke_mcp_write(
@@ -535,8 +766,9 @@ fn map_read_transport_error(
 mod response_parser {
     use icy_canon::parse_strict_unique_json;
     use icy_guard::{
-        AdsAction, GuardError, LiveCampaignBudget, LiveTargetBid, MAX_SAFE_MONEY_CENTS,
-        UpstreamWriteOutcome, sha256_hex,
+        AdsAction, AudienceBidAdjustment, BidStrategy, CampaignBidSettings, CreativeBidAdjustment,
+        GuardError, LiveCampaignBudget, MAX_BID_ADJUSTMENT_PERCENT, MAX_SAFE_MONEY_CENTS,
+        PlacementBidAdjustment, UpstreamWriteOutcome, sha256_hex,
     };
     use rust_decimal::Decimal;
     use rust_decimal::prelude::ToPrimitive;
@@ -545,6 +777,19 @@ mod response_parser {
     use std::str::FromStr;
 
     use crate::upstream::{RawHttpMcpResponse, parse_sse_jsonrpc_response};
+
+    pub(super) struct ParsedLiveTarget {
+        pub(super) target_id: String,
+        pub(super) campaign_id: Option<String>,
+        pub(super) ad_group_id: Option<String>,
+        pub(super) profile_id: String,
+        pub(super) current_bid_cents: i64,
+    }
+
+    pub(super) struct ParsedLiveAdGroup {
+        pub(super) campaign_id: String,
+        pub(super) profile_id: String,
+    }
 
     enum JsonRpcEnvelope {
         Result(Value),
@@ -581,6 +826,8 @@ mod response_parser {
     struct QueryMonetaryBudget {
         value: Value,
         #[serde(default)]
+        rule_value: Option<Value>,
+        #[serde(default)]
         currency_code: Option<String>,
     }
 
@@ -590,6 +837,55 @@ mod response_parser {
         bid: Value,
         #[serde(default)]
         currency_code: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct QueryBidSettingsRaw {
+        #[serde(default)]
+        bid_strategy: Option<Value>,
+        #[serde(default)]
+        bid_adjustments: Option<Value>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct QueryBidAdjustmentsRaw {
+        #[serde(default)]
+        placement_bid_adjustments: Option<Value>,
+        #[serde(default)]
+        audience_bid_adjustments: Option<Value>,
+        #[serde(default)]
+        creative_bid_adjustments: Option<Value>,
+        #[serde(default)]
+        shopper_segment_bid_adjustments: Option<Value>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct QueryPlacementAdjRaw {
+        #[serde(default)]
+        placement: Option<Value>,
+        #[serde(default)]
+        percentage: Option<Value>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct QueryAudienceAdjRaw {
+        #[serde(default)]
+        audience_id: Option<Value>,
+        #[serde(default)]
+        percentage: Option<Value>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct QueryCreativeAdjRaw {
+        #[serde(default)]
+        creative_type: Option<Value>,
+        #[serde(default)]
+        percentage: Option<Value>,
     }
 
     /// Parses and validates a live-read HTTP response, failing closed on any non-2xx status,
@@ -725,22 +1021,389 @@ mod response_parser {
                 .monetary_budget
                 .value,
         )?;
+        let current_rule_budget_cents = match &budget
+            .budget_value
+            .monetary_budget_value
+            .monetary_budget
+            .rule_value
+        {
+            None | Some(Value::Null) => None,
+            Some(rv) => Some(parse_positive_cents(rv)?),
+        };
 
         Ok(Some(LiveCampaignBudget {
             campaign_id,
             profile_id,
             portfolio_id,
             current_budget_cents,
+            current_rule_budget_cents,
         }))
     }
 
-    /// Strictly parses a `query_target` payload object into `Option<LiveTargetBid>`.
+    /// Strictly parses a `query_campaign` payload object to extract the campaign's
+    /// `optimizations.bidSettings` (`bidStrategy`, `placementBidAdjustments`,
+    /// `audienceBidAdjustments`, `creativeBidAdjustments`).
+    ///
+    /// Fails closed if `optimizations` or `optimizations.bidSettings` is missing/null, if
+    /// `bidStrategy` is `RULE_BASED`/missing/unknown, or if any adjustment percentage is
+    /// negative, >900, non-integer, or missing. Only explicitly absent or empty lists mean 0%,
+    /// and only when `bidSettings` itself was returned.
+    pub(super) fn parse_query_campaign_bid_settings_payload(
+        payload: &Map<String, Value>,
+        expected_campaign_id: &str,
+        header_profile_id: &str,
+    ) -> Result<Option<(CampaignBidSettings, String)>, GuardError> {
+        reject_unknown_keys(
+            payload,
+            &["campaigns", "nextToken", "errors", "error", "totalResults"],
+            "query_campaign response",
+        )?;
+        reject_invalid_total_results(payload, "query_campaign response")?;
+        reject_present_errors(payload, "query_campaign response")?;
+        reject_non_empty_next_token(payload, "query_campaign response")?;
+
+        let campaigns = payload
+            .get("campaigns")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                GuardError::Upstream("query_campaign response missing 'campaigns' array".to_owned())
+            })?;
+
+        if campaigns.is_empty() {
+            return Ok(None);
+        }
+        if campaigns.len() != 1 {
+            return Err(GuardError::Upstream(format!(
+                "query_campaign returned {} campaigns for single campaign_id",
+                campaigns.len()
+            )));
+        }
+
+        let item = campaigns[0].as_object().ok_or_else(|| {
+            GuardError::Upstream("query_campaign campaign entry is not a JSON object".to_owned())
+        })?;
+        reject_present_errors(item, "query_campaign campaign entry")?;
+
+        let campaign_id = require_non_empty_str(item, "campaignId", "query_campaign")?;
+        if campaign_id != expected_campaign_id {
+            return Err(GuardError::Upstream(
+                "query_campaign returned mismatched campaignId".to_owned(),
+            ));
+        }
+
+        let profile_id = optional_non_empty_str(item, "profileId", "query_campaign")?
+            .unwrap_or_else(|| header_profile_id.to_owned());
+
+        let optimizations = item
+            .get("optimizations")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                GuardError::Upstream(
+                    "query_campaign entry missing 'optimizations' object (fail-closed)".to_owned(),
+                )
+            })?;
+        let bid_settings_val = optimizations.get("bidSettings").ok_or_else(|| {
+            GuardError::Upstream(
+                "query_campaign entry missing 'optimizations.bidSettings' (fail-closed)".to_owned(),
+            )
+        })?;
+        if !bid_settings_val.is_object() {
+            return Err(GuardError::Upstream(
+                "query_campaign 'optimizations.bidSettings' must be a JSON object".to_owned(),
+            ));
+        }
+
+        let bid_settings = parse_bid_settings_value(bid_settings_val)?;
+        Ok(Some((bid_settings, profile_id)))
+    }
+
+    fn parse_bid_settings_value(val: &Value) -> Result<CampaignBidSettings, GuardError> {
+        let raw: QueryBidSettingsRaw = serde_json::from_value(val.clone()).map_err(|_| {
+            GuardError::Upstream(
+                "query_campaign optimizations.bidSettings failed strict schema check".to_owned(),
+            )
+        })?;
+
+        let strategy_str = raw
+            .bid_strategy
+            .as_ref()
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                GuardError::Upstream(
+                    "query_campaign optimizations.bidSettings.bidStrategy is missing or not a string"
+                        .to_owned(),
+                )
+            })?;
+        let bid_strategy = BidStrategy::from_str_strict(strategy_str)?;
+
+        let adjustments = match raw.bid_adjustments {
+            None | Some(Value::Null) => ParsedBidAdjustments::default(),
+            Some(adj_val) => parse_bid_adjustments_value(&adj_val)?,
+        };
+
+        Ok(CampaignBidSettings {
+            bid_strategy,
+            placement_bid_adjustments: adjustments.placements,
+            audience_bid_adjustments: adjustments.audiences,
+            creative_bid_adjustments: adjustments.creatives,
+        })
+    }
+
+    #[derive(Default)]
+    struct ParsedBidAdjustments {
+        placements: Vec<PlacementBidAdjustment>,
+        audiences: Vec<AudienceBidAdjustment>,
+        creatives: Vec<CreativeBidAdjustment>,
+    }
+
+    fn parse_bid_adjustments_value(val: &Value) -> Result<ParsedBidAdjustments, GuardError> {
+        if !val.is_object() {
+            return Err(GuardError::Upstream(
+                "optimizations.bidSettings.bidAdjustments must be a JSON object".to_owned(),
+            ));
+        }
+        let raw: QueryBidAdjustmentsRaw = serde_json::from_value(val.clone()).map_err(|_| {
+            GuardError::Upstream(
+                "optimizations.bidSettings.bidAdjustments failed strict schema check".to_owned(),
+            )
+        })?;
+
+        if let Some(sb_val) = raw.shopper_segment_bid_adjustments
+            && !sb_val.is_null()
+        {
+            let arr = sb_val.as_array().ok_or_else(|| {
+                GuardError::Upstream(
+                    "shopperSegmentBidAdjustments must be an array or null".to_owned(),
+                )
+            })?;
+            if !arr.is_empty() {
+                return Err(GuardError::Upstream(
+                    "non-empty legacy shopperSegmentBidAdjustments is unsupported (fail-closed)"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        let placements = match raw.placement_bid_adjustments {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let parsed: QueryPlacementAdjRaw =
+                        serde_json::from_value(item).map_err(|_| {
+                            GuardError::Upstream(
+                                "placementBidAdjustments entry failed strict schema check"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let placement = parsed
+                        .placement
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            GuardError::Upstream(
+                                "placementBidAdjustments entry missing string 'placement'"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let percentage = parse_adjustment_percentage_value(
+                        parsed.percentage.as_ref(),
+                        "placementBidAdjustments",
+                    )?;
+                    out.push(PlacementBidAdjustment {
+                        placement: placement.to_owned(),
+                        percentage,
+                    });
+                }
+                out
+            }
+            Some(_) => {
+                return Err(GuardError::Upstream(
+                    "placementBidAdjustments must be an array or null".to_owned(),
+                ));
+            }
+        };
+
+        let audiences = match raw.audience_bid_adjustments {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let parsed: QueryAudienceAdjRaw =
+                        serde_json::from_value(item).map_err(|_| {
+                            GuardError::Upstream(
+                                "audienceBidAdjustments entry failed strict schema check"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let audience_id = parsed
+                        .audience_id
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .filter(|s| {
+                            !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                        })
+                        .ok_or_else(|| {
+                            GuardError::Upstream(
+                                "audienceBidAdjustments entry missing valid 'audienceId'"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let percentage = parse_adjustment_percentage_value(
+                        parsed.percentage.as_ref(),
+                        "audienceBidAdjustments",
+                    )?;
+                    out.push(AudienceBidAdjustment {
+                        audience_id: audience_id.to_owned(),
+                        percentage,
+                    });
+                }
+                out
+            }
+            Some(_) => {
+                return Err(GuardError::Upstream(
+                    "audienceBidAdjustments must be an array or null".to_owned(),
+                ));
+            }
+        };
+
+        let creatives = match raw.creative_bid_adjustments {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let parsed: QueryCreativeAdjRaw =
+                        serde_json::from_value(item).map_err(|_| {
+                            GuardError::Upstream(
+                                "creativeBidAdjustments entry failed strict schema check"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let creative_type = match parsed.creative_type {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s))
+                            if !s.is_empty()
+                                && !s.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+                        {
+                            Some(s)
+                        }
+                        Some(_) => {
+                            return Err(GuardError::Upstream(
+                                "creativeBidAdjustments entry has invalid 'creativeType'"
+                                    .to_owned(),
+                            ));
+                        }
+                    };
+                    let percentage = parse_adjustment_percentage_value(
+                        parsed.percentage.as_ref(),
+                        "creativeBidAdjustments",
+                    )?;
+                    out.push(CreativeBidAdjustment {
+                        creative_type,
+                        percentage,
+                    });
+                }
+                out
+            }
+            Some(_) => {
+                return Err(GuardError::Upstream(
+                    "creativeBidAdjustments must be an array or null".to_owned(),
+                ));
+            }
+        };
+
+        Ok(ParsedBidAdjustments {
+            placements,
+            audiences,
+            creatives,
+        })
+    }
+
+    fn parse_adjustment_percentage_value(
+        val: Option<&Value>,
+        context: &'static str,
+    ) -> Result<i64, GuardError> {
+        let Some(v) = val else {
+            return Err(GuardError::Upstream(format!(
+                "{context} entry missing required 'percentage'"
+            )));
+        };
+        let Some(n) = v.as_i64() else {
+            return Err(GuardError::Upstream(format!(
+                "{context} 'percentage' must be an integer in 0..={MAX_BID_ADJUSTMENT_PERCENT}"
+            )));
+        };
+        if !(0..=MAX_BID_ADJUSTMENT_PERCENT).contains(&n) {
+            return Err(GuardError::Upstream(format!(
+                "{context} 'percentage' ({n}) out of valid range 0..={MAX_BID_ADJUSTMENT_PERCENT}"
+            )));
+        }
+        Ok(n)
+    }
+
+    /// Strictly parses a `query_ad_group` payload object (`SPAdGroupSuccessResponse`) into
+    /// `Option<ParsedLiveAdGroup>`.
+    pub(super) fn parse_query_ad_group_payload(
+        payload: &Map<String, Value>,
+        expected_ad_group_id: &str,
+        header_profile_id: &str,
+    ) -> Result<Option<ParsedLiveAdGroup>, GuardError> {
+        reject_unknown_keys(
+            payload,
+            &["adGroups", "nextToken", "errors", "error", "totalResults"],
+            "query_ad_group response",
+        )?;
+        reject_invalid_total_results(payload, "query_ad_group response")?;
+        reject_present_errors(payload, "query_ad_group response")?;
+        reject_non_empty_next_token(payload, "query_ad_group response")?;
+
+        let ad_groups = payload
+            .get("adGroups")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                GuardError::Upstream("query_ad_group response missing 'adGroups' array".to_owned())
+            })?;
+
+        if ad_groups.is_empty() {
+            return Ok(None);
+        }
+        if ad_groups.len() != 1 {
+            return Err(GuardError::Upstream(format!(
+                "query_ad_group returned {} ad groups for single ad_group_id",
+                ad_groups.len()
+            )));
+        }
+
+        let item = ad_groups[0].as_object().ok_or_else(|| {
+            GuardError::Upstream("query_ad_group entry is not a JSON object".to_owned())
+        })?;
+        reject_present_errors(item, "query_ad_group entry")?;
+
+        let ad_group_id = require_non_empty_str(item, "adGroupId", "query_ad_group")?;
+        if ad_group_id != expected_ad_group_id {
+            return Err(GuardError::Upstream(
+                "query_ad_group returned mismatched adGroupId".to_owned(),
+            ));
+        }
+        let campaign_id = require_non_empty_str(item, "campaignId", "query_ad_group")?;
+        let profile_id = optional_non_empty_str(item, "profileId", "query_ad_group")?
+            .unwrap_or_else(|| header_profile_id.to_owned());
+
+        Ok(Some(ParsedLiveAdGroup {
+            campaign_id,
+            profile_id,
+        }))
+    }
+
+    /// Strictly parses a `query_target` payload object (`SPTargetSuccessResponse`) into
+    /// `Option<ParsedLiveTarget>`. Supports both campaign-level (`campaignId`) and ad-group-level
+    /// (`adGroupId`) SP targets.
     /// Returns `Ok(None)` ONLY when `targets` is cleanly empty with no `errors` or `nextToken`.
     pub(super) fn parse_query_target_payload(
         payload: &Map<String, Value>,
         expected_target_id: &str,
         header_profile_id: &str,
-    ) -> Result<Option<LiveTargetBid>, GuardError> {
+    ) -> Result<Option<ParsedLiveTarget>, GuardError> {
         reject_unknown_keys(
             payload,
             &["targets", "nextToken", "errors", "error", "totalResults"],
@@ -778,7 +1441,54 @@ mod response_parser {
                 "query_target returned mismatched targetId".to_owned(),
             ));
         }
-        let campaign_id = require_non_empty_str(item, "campaignId", "query_target")?;
+        if let Some(neg) = item.get("negative") {
+            match neg.as_bool() {
+                Some(false) => {}
+                Some(true) => {
+                    return Err(GuardError::Upstream(
+                        "query_target returned a negative target (cannot bid on negative targets)"
+                            .to_owned(),
+                    ));
+                }
+                None => {
+                    return Err(GuardError::Upstream(
+                        "query_target field 'negative' must be a boolean".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let campaign_id = optional_non_empty_str(item, "campaignId", "query_target")?;
+        let ad_group_id = optional_non_empty_str(item, "adGroupId", "query_target")?;
+        if let Some(level) = optional_non_empty_str(item, "targetLevel", "query_target")? {
+            match level.as_str() {
+                "CAMPAIGN" => {
+                    if campaign_id.is_none() {
+                        return Err(GuardError::Upstream(
+                            "query_target targetLevel=CAMPAIGN missing 'campaignId'".to_owned(),
+                        ));
+                    }
+                }
+                "AD_GROUP" => {
+                    if ad_group_id.is_none() {
+                        return Err(GuardError::Upstream(
+                            "query_target targetLevel=AD_GROUP missing 'adGroupId'".to_owned(),
+                        ));
+                    }
+                }
+                other => {
+                    return Err(GuardError::Upstream(format!(
+                        "query_target unsupported targetLevel '{other}'"
+                    )));
+                }
+            }
+        }
+        if campaign_id.is_none() && ad_group_id.is_none() {
+            return Err(GuardError::Upstream(
+                "query_target entry missing both 'campaignId' and 'adGroupId'".to_owned(),
+            ));
+        }
+
         let profile_id = optional_non_empty_str(item, "profileId", "query_target")?
             .unwrap_or_else(|| header_profile_id.to_owned());
 
@@ -793,9 +1503,10 @@ mod response_parser {
         }
         let current_bid_cents = parse_positive_cents(&bid.bid)?;
 
-        Ok(Some(LiveTargetBid {
+        Ok(Some(ParsedLiveTarget {
             target_id,
             campaign_id,
+            ad_group_id,
             profile_id,
             current_bid_cents,
         }))
@@ -1076,7 +1787,26 @@ mod response_parser {
         let val = obj.get("error").or_else(|| obj.get("errors"));
         match val {
             None | Some(Value::Null) => Ok(0),
-            Some(Value::Array(arr)) => Ok(arr.len()),
+            Some(Value::Array(arr)) => {
+                for entry in arr {
+                    let Some(m) = entry.as_object() else {
+                        return Err("error array entry is not an object");
+                    };
+                    if m.is_empty() {
+                        return Err("empty error entry object");
+                    }
+                    // API v1 ErrorsIndex requires `errors` to have minItems: 1 when present.
+                    if let Some(inner_errs) = m.get("errors") {
+                        match inner_errs.as_array() {
+                            Some(inner) if !inner.is_empty() => {}
+                            _ => {
+                                return Err("ErrorsIndex 'errors' field must be a non-empty array");
+                            }
+                        }
+                    }
+                }
+                Ok(arr.len())
+            }
             Some(Value::Object(m)) if m.is_empty() => Err("empty error object"),
             Some(Value::Object(_)) => Ok(1),
             Some(Value::String(s)) if !s.trim().is_empty() => Ok(1),
@@ -1088,6 +1818,11 @@ mod response_parser {
         let Some(obj) = item.as_object() else {
             return ItemOutcome::Unknown;
         };
+        if let Some(idx) = obj.get("index")
+            && idx.as_i64() != Some(0)
+        {
+            return ItemOutcome::Unknown;
+        }
         if has_non_empty_error(obj.get("error"))
             || has_non_empty_error(obj.get("errors"))
             || has_non_empty_error(obj.get("errorCode"))
@@ -1108,6 +1843,15 @@ mod response_parser {
             && !code.eq_ignore_ascii_case("OK")
         {
             return ItemOutcome::Error;
+        }
+        // Inspect nested API v1 MultiStatusSuccess resource (`campaign` / `target` / `adGroup`).
+        for nested_key in ["campaign", "target", "adGroup"] {
+            if let Some(nested) = obj.get(nested_key) {
+                match inspect_single_item_status(nested) {
+                    ItemOutcome::Ok => {}
+                    other => return other,
+                }
+            }
         }
         ItemOutcome::Ok
     }

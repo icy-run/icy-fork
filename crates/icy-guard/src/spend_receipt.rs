@@ -8,11 +8,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 
+use crate::args::json_number_to_cents;
 use crate::contracts::{
-    ApprovalMethod, ReceiptError, ReceiptSignature, SPEND_RECEIPT_ALGORITHM,
+    AdsAction, ApprovalMethod, ReceiptError, ReceiptSignature, SPEND_RECEIPT_ALGORITHM,
     SPEND_RECEIPT_CANONICALIZATION, SPEND_RECEIPT_SCHEMA_VERSION, SignedSpendReceipt,
-    SpendReceiptPayload, SpendReceiptRow, canonical_jcs_bytes, canonical_jcs_sha256,
-    compute_approval_challenge_sha256, sha256_hex,
+    SpendReceiptPayload, SpendReceiptRow, StageSeenValues, canonical_jcs_bytes,
+    canonical_jcs_sha256, compute_approval_challenge_sha256, compute_stage_challenge_sha256,
+    sha256_hex,
 };
 
 /// Encodes a 32-byte Ed25519 verifying key as base64url without padding.
@@ -198,6 +200,224 @@ pub fn receipt_from_row(row: &SpendReceiptRow) -> Result<SignedSpendReceipt, Rec
     Ok(SignedSpendReceipt { payload, signature })
 }
 
+/// Classification of a TOTP-approved receipt's spend direction for Item E enforcement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TotpReceiptDirection {
+    /// Receipt contains valid positive current and new amounts with `new < current`.
+    ConfirmedDecrease,
+    /// Receipt represents an increase/non-decrease or disallowed action for TOTP (must exit 1).
+    IncreaseOrForbidden(String),
+    /// Receipt lacks the amount numbers needed to confirm a decrease (must exit 2 / unknown).
+    MissingAmounts,
+}
+
+/// Inspects a TOTP-approved [`SpendReceiptPayload`] to determine whether it was a strict
+/// decrease, a forbidden increase/non-decrease, or lacks the numbers to tell.
+#[must_use]
+pub fn classify_totp_receipt_direction(payload: &SpendReceiptPayload) -> TotpReceiptDirection {
+    let action = AdsAction::from_tool_name(&payload.request.tool_name);
+    if action == Some(AdsAction::DeleteCampaign) {
+        return TotpReceiptDirection::IncreaseOrForbidden(
+            "TOTP approval is forbidden for campaign deletion".to_owned(),
+        );
+    }
+
+    let Some(ctx) = payload.preflight_context.as_object() else {
+        return TotpReceiptDirection::MissingAmounts;
+    };
+
+    let kind = ctx.get("kind").and_then(serde_json::Value::as_str);
+    let is_budget = action == Some(AdsAction::UpdateCampaignBudget)
+        || kind == Some("budget")
+        || (action.is_none()
+            && (ctx.contains_key("current_budget_cents") || ctx.contains_key("new_budget_cents")));
+    let is_bid = action == Some(AdsAction::UpdateTargetBid)
+        || kind == Some("bid")
+        || (action.is_none()
+            && (ctx.contains_key("current_bid_cents") || ctx.contains_key("new_bid_cents")));
+
+    let (cur_key, new_key, args_new_cents) = if is_budget {
+        (
+            "current_budget_cents",
+            "new_budget_cents",
+            extract_args_new_budget_cents(&payload.request.args),
+        )
+    } else if is_bid {
+        (
+            "current_bid_cents",
+            "new_bid_cents",
+            extract_args_new_bid_cents(&payload.request.args),
+        )
+    } else {
+        if ctx
+            .get("delta_bps")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|d| d > 0)
+        {
+            return TotpReceiptDirection::IncreaseOrForbidden(
+                "TOTP approval has positive delta_bps".to_owned(),
+            );
+        }
+        return TotpReceiptDirection::MissingAmounts;
+    };
+
+    let cur = ctx
+        .get(cur_key)
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&v| v > 0);
+    let new = ctx
+        .get(new_key)
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&v| v > 0);
+    let delta_bps = ctx.get("delta_bps").and_then(serde_json::Value::as_i64);
+
+    match (cur, new) {
+        (Some(c), Some(n)) => {
+            if n >= c {
+                return TotpReceiptDirection::IncreaseOrForbidden(format!(
+                    "TOTP code approved a non-decrease ({cur_key}={c} -> {new_key}={n} cents); hardware key required for increases"
+                ));
+            }
+            if let Some(an) = args_new_cents
+                && (an != n || an >= c)
+            {
+                return TotpReceiptDirection::IncreaseOrForbidden(format!(
+                    "TOTP receipt request args amount ({an} cents) disagrees with decrease ({c} -> {n} cents)"
+                ));
+            }
+            if delta_bps.is_some_and(|d| d >= 0) {
+                return TotpReceiptDirection::IncreaseOrForbidden(
+                    "TOTP receipt preflight delta_bps is non-negative".to_owned(),
+                );
+            }
+            TotpReceiptDirection::ConfirmedDecrease
+        }
+        (Some(c), None) => {
+            if let Some(an) = args_new_cents
+                && an >= c
+            {
+                return TotpReceiptDirection::IncreaseOrForbidden(format!(
+                    "TOTP code approved a non-decrease ({cur_key}={c} -> args={an} cents)"
+                ));
+            }
+            if delta_bps.is_some_and(|d| d > 0) {
+                return TotpReceiptDirection::IncreaseOrForbidden(
+                    "TOTP approval has positive delta_bps".to_owned(),
+                );
+            }
+            TotpReceiptDirection::MissingAmounts
+        }
+        _ => {
+            if delta_bps.is_some_and(|d| d > 0) {
+                return TotpReceiptDirection::IncreaseOrForbidden(
+                    "TOTP approval has positive delta_bps".to_owned(),
+                );
+            }
+            TotpReceiptDirection::MissingAmounts
+        }
+    }
+}
+
+fn extract_args_new_budget_cents(args: &serde_json::Value) -> Option<i64> {
+    if let Some(val) = args
+        .pointer("/body/campaigns/0/budgets/0/budgetValue/monetaryBudgetValue/monetaryBudget/value")
+    {
+        return json_number_to_cents(val).ok();
+    }
+    args.get("new_budget_cents")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&v| v > 0)
+}
+
+fn extract_args_new_bid_cents(args: &serde_json::Value) -> Option<i64> {
+    if let Some(val) = args.pointer("/body/targets/0/bid/bid") {
+        return json_number_to_cents(val).ok();
+    }
+    args.get("new_bid_cents")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&v| v > 0)
+}
+
+fn extract_seen_values_from_preflight(ctx: &serde_json::Value) -> Option<StageSeenValues> {
+    let obj = ctx.as_object()?;
+    if let Some(cur_budget) = obj
+        .get("current_budget_cents")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&v| v > 0)
+    {
+        let rule_budget_cents = obj
+            .get("current_rule_budget_cents")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|&v| v > 0);
+        return Some(StageSeenValues {
+            current_amount_cents: cur_budget,
+            highest_bid_cents: None,
+            rule_budget_cents,
+        });
+    }
+    if let Some(cur_bid) = obj
+        .get("current_bid_cents")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&v| v > 0)
+    {
+        let highest_bid_cents = obj
+            .get("highest_possible_bid_cents")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|&v| v > 0);
+        return Some(StageSeenValues {
+            current_amount_cents: cur_bid,
+            highest_bid_cents,
+            rule_budget_cents: None,
+        });
+    }
+    None
+}
+
+fn verify_seen_values_match_preflight(
+    seen: &StageSeenValues,
+    ctx: &serde_json::Value,
+) -> Result<(), ReceiptError> {
+    if seen.current_amount_cents <= 0
+        || seen.highest_bid_cents.is_some_and(|v| v <= 0)
+        || seen.rule_budget_cents.is_some_and(|v| v <= 0)
+    {
+        return Err(ReceiptError::MalformedApproval(
+            "approval.seen_values contains non-positive amount".to_owned(),
+        ));
+    }
+    let Some(obj) = ctx.as_object() else {
+        return Ok(());
+    };
+    if let Some(cur_budget) = obj
+        .get("current_budget_cents")
+        .and_then(serde_json::Value::as_i64)
+    {
+        if cur_budget != seen.current_amount_cents {
+            return Err(ReceiptError::ApprovalChallengeMismatch);
+        }
+        let ctx_rule = obj
+            .get("current_rule_budget_cents")
+            .and_then(serde_json::Value::as_i64);
+        if ctx_rule != seen.rule_budget_cents || seen.highest_bid_cents.is_some() {
+            return Err(ReceiptError::ApprovalChallengeMismatch);
+        }
+    } else if let Some(cur_bid) = obj
+        .get("current_bid_cents")
+        .and_then(serde_json::Value::as_i64)
+    {
+        if cur_bid != seen.current_amount_cents {
+            return Err(ReceiptError::ApprovalChallengeMismatch);
+        }
+        let ctx_highest = obj
+            .get("highest_possible_bid_cents")
+            .and_then(serde_json::Value::as_i64);
+        if ctx_highest != seen.highest_bid_cents || seen.rule_budget_cents.is_some() {
+            return Err(ReceiptError::ApprovalChallengeMismatch);
+        }
+    }
+    Ok(())
+}
+
 fn validate_approval_and_policy_consistency(
     payload: &SpendReceiptPayload,
 ) -> Result<(), ReceiptError> {
@@ -231,13 +451,35 @@ fn validate_approval_and_policy_consistency(
                 ));
             }
 
-            let expected_challenge = compute_approval_challenge_sha256(
-                &approval.stage_id,
-                &payload.request.canonical_args_sha256,
-                &payload.policy_evaluation.policy_bundle_sha256,
-            );
-            if expected_challenge != approval.challenge_sha256 {
-                return Err(ReceiptError::ApprovalChallengeMismatch);
+            if let Some(seen) = &approval.seen_values {
+                verify_seen_values_match_preflight(seen, &payload.preflight_context)?;
+                let expected_challenge = compute_stage_challenge_sha256(
+                    &approval.stage_id,
+                    &payload.request.canonical_args_sha256,
+                    &payload.policy_evaluation.policy_bundle_sha256,
+                    seen,
+                );
+                if expected_challenge != approval.challenge_sha256 {
+                    return Err(ReceiptError::ApprovalChallengeMismatch);
+                }
+            } else {
+                let legacy_challenge = compute_approval_challenge_sha256(
+                    &approval.stage_id,
+                    &payload.request.canonical_args_sha256,
+                    &payload.policy_evaluation.policy_bundle_sha256,
+                );
+                let seen_match = extract_seen_values_from_preflight(&payload.preflight_context)
+                    .is_some_and(|seen| {
+                        compute_stage_challenge_sha256(
+                            &approval.stage_id,
+                            &payload.request.canonical_args_sha256,
+                            &payload.policy_evaluation.policy_bundle_sha256,
+                            &seen,
+                        ) == approval.challenge_sha256
+                    });
+                if !seen_match && legacy_challenge != approval.challenge_sha256 {
+                    return Err(ReceiptError::ApprovalChallengeMismatch);
+                }
             }
 
             let method = ApprovalMethod::from_str_strict(&approval.method).ok_or_else(|| {
@@ -284,6 +526,11 @@ fn validate_approval_and_policy_consistency(
                         return Err(ReceiptError::MalformedApproval(
                             "totp approval missing totp_window_unix".to_owned(),
                         ));
+                    }
+                    if let TotpReceiptDirection::IncreaseOrForbidden(detail) =
+                        classify_totp_receipt_direction(payload)
+                    {
+                        return Err(ReceiptError::TotpIncreaseForbidden { detail });
                     }
                 }
             }

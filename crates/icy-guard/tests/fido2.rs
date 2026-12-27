@@ -984,6 +984,7 @@ fn receipt_fido2_approval_offline_check_verifies_webauthn_and_ctap2_and_rejects_
             signature_b64url: URL_SAFE_NO_PAD.encode(&web.signature_der),
         }),
         totp_window_unix: None,
+        seen_values: None,
     };
     assert_eq!(
         verify_receipt_fido2_approval(&web_approval, &pubkey, None)
@@ -1018,6 +1019,7 @@ fn receipt_fido2_approval_offline_check_verifies_webauthn_and_ctap2_and_rejects_
             signature_b64url: URL_SAFE_NO_PAD.encode(&usb.signature_der),
         }),
         totp_window_unix: None,
+        seen_values: None,
     };
     assert_eq!(
         verify_receipt_fido2_approval(&usb_approval, &pubkey, None)
@@ -1043,6 +1045,7 @@ fn receipt_fido2_approval_offline_check_verifies_webauthn_and_ctap2_and_rejects_
             signature_b64url: URL_SAFE_NO_PAD.encode(&reject_web.signature_der),
         }),
         totp_window_unix: None,
+        seen_values: None,
     };
     assert_eq!(
         verify_receipt_fido2_approval(&cross_purpose, &pubkey, None),

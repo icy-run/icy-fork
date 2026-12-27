@@ -19,6 +19,22 @@ when {
     (context.min_asin_days_of_supply < 14 || context.has_buy_box == false)
 };
 
+@id("stage-forbid-budget-increase-over-max")
+forbid (principal, action == Action::"postupdate_campaign_budget", resource)
+when {
+    context.new_budget_cents > context.current_budget_cents &&
+    (context.effective_new_budget_cents > resource.max_daily_budget_cents ||
+     context.new_budget_cents > resource.max_daily_budget_cents)
+};
+
+@id("stage-forbid-bid-increase-over-max-cpc")
+forbid (principal, action == Action::"postupdate_target_bid", resource)
+when {
+    context.new_bid_cents > context.current_bid_cents &&
+    (context.highest_possible_bid_cents > resource.max_cpc_cents ||
+     context.new_bid_cents > resource.max_cpc_cents)
+};
+
 @id("stage-permit-elevated-budget-update")
 permit (
     principal in AgentGroup::"ppc_optimizer",
@@ -27,7 +43,9 @@ permit (
 ) when {
     resource.portfolio_allowed == true &&
     context.new_budget_cents >= resource.min_daily_budget_cents &&
-    context.new_budget_cents <= resource.max_daily_budget_cents &&
+    (context.new_budget_cents < context.current_budget_cents ||
+     (context.new_budget_cents <= resource.max_daily_budget_cents &&
+      context.effective_new_budget_cents <= resource.max_daily_budget_cents)) &&
     context.delta_bps <= 10000
 };
 
@@ -38,5 +56,7 @@ permit (
     resource
 ) when {
     context.new_bid_cents >= 10 &&
-    context.new_bid_cents <= resource.max_cpc_cents
+    (context.new_bid_cents < context.current_bid_cents ||
+     (context.new_bid_cents <= resource.max_cpc_cents &&
+      context.highest_possible_bid_cents <= resource.max_cpc_cents))
 };

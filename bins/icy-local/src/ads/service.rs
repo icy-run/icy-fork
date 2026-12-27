@@ -17,17 +17,19 @@ use icy_guard::policy::{Cvc5PolicyTierVerifier, evaluate_single_tier};
 use icy_guard::preflight::hydrate_preflight;
 use icy_guard::spend_receipt::sign_receipt;
 use icy_guard::{
-    ActorRecord, AdsAction, AdsAgentPrincipal, AdsPreflight, AmazonAdsClient, ApprovalMethod,
-    ApprovalRecord, AttemptStatus, CEDAR_VERSION, FIDO2_RP_ID, Fido2CredentialRecord, GuardError,
-    GuardOutcome, GuardStateSource, IssuedNonceRecord, MutationAttemptRow, NoncePurpose,
-    ParsedAdsRequest, PolicyEvalRecord, PolicyTier, PolicyTierVerifier, RequestRecord,
-    RetailContextSource, RuntimeFreezeState, SPEND_RECEIPT_SCHEMA_VERSION, SignedSpendReceipt,
-    SpendReceiptPayload, SpendReceiptRow, StageOutboxRow, StageStatus, TOTP_LOCKOUT_WINDOW_SECS,
-    UpstreamResponseRecord, UpstreamWriteOutcome, UpstreamWriteResult, canonical_jcs_bytes,
-    compute_approval_challenge_sha256, sha256_hex,
+    ActorRecord, AdsAccountLimits, AdsAction, AdsAgentPrincipal, AdsPreflight, AmazonAdsClient,
+    ApprovalMethod, ApprovalRecord, AttemptStatus, CEDAR_VERSION, CampaignBidSettings, FIDO2_RP_ID,
+    Fido2CredentialRecord, GuardError, GuardOutcome, GuardStateSource, IssuedNonceRecord,
+    MutationAttemptRow, NoncePurpose, ParsedAdsRequest, PolicyEvalRecord, PolicyTier,
+    PolicyTierVerifier, RequestRecord, RetailContextSource, RuntimeFreezeState,
+    SPEND_RECEIPT_SCHEMA_VERSION, SignedSpendReceipt, SpendReceiptPayload, SpendReceiptRow,
+    StageOutboxRow, StageStatus, TOTP_LOCKOUT_WINDOW_SECS, UpstreamResponseRecord,
+    UpstreamWriteOutcome, UpstreamWriteResult, canonical_jcs_bytes, compute_effective_budget,
+    compute_stage_challenge_sha256, sha256_hex,
 };
 use icy_store_sqlite::ads::{
-    SpendReceiptExportFilter, StageClaimOutcome, StageListFilter, StageTransitionOutcome,
+    AutoAttemptRecordOutcome, SpendReceiptExportFilter, StageClaimOutcome, StageListFilter,
+    StageTransitionOutcome,
 };
 use icy_store_sqlite::{AuditHmacKey, CallOutcome, EventRecord, SqliteStore};
 use icy_types::{AuditRow, DecisionStatus, TaintState, Verdict};
@@ -45,6 +47,11 @@ use crate::ads::control::{
     ReloadPolicyControlRequest, ReloadPolicyControlResult, UnfreezeControlRequest,
     UnfreezeControlResult,
 };
+use crate::ads::limits::{
+    build_attempt_rate_limits, check_account_increase_limits_api,
+    check_totp_allowed_for_live_preflight, map_limit_rejection_to_api_error,
+    recheck_cedar_with_transactional_snapshot, verify_live_matches_staged,
+};
 use crate::ads::passkey::{
     CredentialSealKey, DEFAULT_WEBAUTHN_ORIGIN, EnrolledKeySummary, EnrolmentAuth,
     EnrolmentFinishRequest, EnrolmentStartResponse, HardwareAssertionProof, PasskeyManager,
@@ -59,9 +66,6 @@ use crate::error::{LocalError, LocalResult};
 use crate::freeze::FreezeLatch;
 use crate::keys::{DeviceKeyPair, SpendReceiptKeyPair};
 use crate::upstream::UpstreamManager;
-
-/// Maximum number of cached staging-time `current_amount_cents` hints held in memory.
-const MAX_CACHED_STAGE_AMOUNTS: usize = 4_096;
 
 /// Reason recorded on crash-recovered `IN_FLIGHT` attempts and orphaned `APPROVED` stages.
 const STARTUP_RECOVERY_REASON: &str = "recovered_in_flight_after_restart";
@@ -397,6 +401,28 @@ impl GuardStateSource for AdsGuardStateSource {
             .await
             .map_err(|e| GuardError::State(format!("24h bid ledger error: {e}")))
     }
+
+    async fn account_budget_increase_24h_cents(
+        &self,
+        profile_id: &str,
+        sealed_handle_id: &str,
+    ) -> Result<i64, GuardError> {
+        self.store
+            .rolling_24h_account_budget_increase_cents(profile_id, sealed_handle_id, Utc::now())
+            .await
+            .map_err(|e| GuardError::State(format!("24h account budget ledger error: {e}")))
+    }
+
+    async fn account_bid_increases_24h(
+        &self,
+        profile_id: &str,
+        sealed_handle_id: &str,
+    ) -> Result<i64, GuardError> {
+        self.store
+            .rolling_24h_account_bid_increases(profile_id, sealed_handle_id, Utc::now())
+            .await
+            .map_err(|e| GuardError::State(format!("24h account bid ledger error: {e}")))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -707,6 +733,20 @@ impl AdsApiError {
         self
     }
 
+    pub(crate) fn with_code_and_reasons(
+        status: http::StatusCode,
+        error_code: impl Into<String>,
+        message: impl Into<String>,
+        reason_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            status,
+            error_code: error_code.into(),
+            message: message.into(),
+            reason_ids,
+        }
+    }
+
     fn from_totp(err: TotpError) -> Self {
         let code = match &err {
             TotpError::LockedOut { .. } => "ICY_ADS_TOTP_LOCKED_OUT",
@@ -781,7 +821,6 @@ pub struct AdsService {
     policy_verifier: Arc<dyn PolicyTierVerifier>,
     policy_manager: Arc<AdsPolicyManager>,
     profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    stage_current_amounts: Mutex<HashMap<String, i64>>,
     _ephemeral_home: Option<tempfile::TempDir>,
 }
 
@@ -908,7 +947,6 @@ impl AdsService {
             policy_verifier,
             policy_manager,
             profile_locks: Mutex::new(HashMap::new()),
-            stage_current_amounts: Mutex::new(HashMap::new()),
             _ephemeral_home: ephemeral_home,
         });
 
@@ -1024,32 +1062,6 @@ impl AdsService {
             Some(Some(allowed)) => allowed.iter().any(|u| u == upstream_name),
             _ => true,
         }
-    }
-
-    fn cache_stage_current_amount(&self, stage_id: &str, preflight: &AdsPreflight) {
-        let current_cents = match preflight {
-            AdsPreflight::Budget(b) => Some(b.current_budget_cents),
-            AdsPreflight::Bid(b) => Some(b.current_bid_cents),
-            AdsPreflight::DeleteCampaign(_) => None,
-        };
-        if let Some(cents) = current_cents {
-            let mut guard = self
-                .stage_current_amounts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.len() >= MAX_CACHED_STAGE_AMOUNTS {
-                guard.clear();
-            }
-            guard.insert(stage_id.to_owned(), cents);
-        }
-    }
-
-    fn cached_stage_current_amount(&self, stage_id: &str) -> Option<i64> {
-        self.stage_current_amounts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(stage_id)
-            .copied()
     }
 
     // -----------------------------------------------------------------------
@@ -1327,6 +1339,22 @@ impl AdsService {
             }
         };
 
+        // Enforce Item B whole-account 24h limits for automatic and staged increases alike
+        // (an approval cannot exceed them, and unset max_account_budget_increase_24h_cents refuses
+        // every budget or bid increase).
+        if matches!(
+            outcome,
+            GuardOutcome::AutoAllow { .. } | GuardOutcome::StageRequired { .. }
+        ) && let Err(api_err) = check_account_increase_limits_api(&preflight, &limits)
+        {
+            return GuardedWriteOutcome::Denied {
+                reason: api_err.message,
+                reason_ids: api_err.reason_ids,
+                error_code: Some(api_err.error_code),
+                canonical_args_sha256: canonical_args_sha256_bytes,
+            };
+        }
+
         match outcome {
             GuardOutcome::HardDeny { reason_ids } => {
                 let detail = if reason_ids.is_empty() {
@@ -1345,6 +1373,30 @@ impl AdsService {
                 }
             }
             GuardOutcome::StageRequired { matched_ids } => {
+                let Some(seen) = preflight.seen_values() else {
+                    return GuardedWriteOutcome::Denied {
+                        reason: "refusing to stage action without live seen values".to_owned(),
+                        reason_ids: vec!["ads_stage_missing_seen".to_owned()],
+                        error_code: Some("ICY_ADS_STAGE_ERROR".to_owned()),
+                        canonical_args_sha256: canonical_args_sha256_bytes,
+                    };
+                };
+                let staged_bid_settings_json = match preflight
+                    .bid_settings()
+                    .map(serde_json::to_string)
+                    .transpose()
+                {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        return GuardedWriteOutcome::Denied {
+                            reason: format!("failed to serialize staged bid settings: {e}"),
+                            reason_ids: vec!["ads_stage_serialize_error".to_owned()],
+                            error_code: Some("ICY_ADS_STAGE_ERROR".to_owned()),
+                            canonical_args_sha256: canonical_args_sha256_bytes,
+                        };
+                    }
+                };
+
                 let stage_uuid = Uuid::now_v7();
                 let stage_id = stage_uuid.to_string();
                 let now = Utc::now();
@@ -1362,10 +1414,11 @@ impl AdsService {
                         };
                     }
                 };
-                let challenge_sha256 = compute_approval_challenge_sha256(
+                let challenge_sha256 = compute_stage_challenge_sha256(
                     &stage_id,
                     &canonical_args_sha256_hex,
                     &active_bundle.metadata.policy_bundle_sha256,
+                    &seen,
                 );
 
                 let row = StageOutboxRow {
@@ -1383,6 +1436,10 @@ impl AdsService {
                     schema_sha256: active_bundle.metadata.schema_sha256.clone(),
                     matched_policy_ids_json,
                     challenge_sha256,
+                    staged_current_amount_cents: seen.current_amount_cents,
+                    staged_highest_bid_cents: seen.highest_bid_cents,
+                    staged_rule_budget_cents: seen.rule_budget_cents,
+                    staged_bid_settings_json,
                     status: StageStatus::Pending,
                     created_at_utc,
                     expires_at_utc: expires_at_utc.clone(),
@@ -1398,7 +1455,6 @@ impl AdsService {
                         canonical_args_sha256: canonical_args_sha256_bytes,
                     };
                 }
-                self.cache_stage_current_amount(&stage_id, &preflight);
 
                 GuardedWriteOutcome::Staged {
                     stage_id: stage_uuid,
@@ -1419,6 +1475,7 @@ impl AdsService {
                     svc.execute_auto_mutation(
                         call_id,
                         principal,
+                        limits,
                         upstream_owned,
                         tool_owned,
                         header_profile_id,
@@ -1453,6 +1510,7 @@ impl AdsService {
         &self,
         call_id: Uuid,
         principal: AdsAgentPrincipal,
+        limits: AdsAccountLimits,
         upstream_name: String,
         raw_tool_name: String,
         header_profile_id: String,
@@ -1466,7 +1524,8 @@ impl AdsService {
         canonical_args_sha256_bytes: [u8; 32],
     ) -> GuardedWriteOutcome {
         let attempt_id = Uuid::now_v7().to_string();
-        let started_at_utc = format_utc(Utc::now());
+        let now = Utc::now();
+        let started_at_utc = format_utc(now);
         let matched_policy_ids_json = match serde_json::to_string(&matched_ids) {
             Ok(s) => s,
             Err(e) => {
@@ -1516,6 +1575,7 @@ impl AdsService {
             entity_type: parsed_req.entity_type(),
             entity_id: parsed_req.entity_id().to_owned(),
             delta_bps: preflight.delta_bps(),
+            delta_cents: preflight.delta_cents(),
             canonical_args_json,
             canonical_args_sha256: canonical_args_sha256_hex.clone(),
             policy_bundle_sha256: active_bundle.metadata.policy_bundle_sha256.clone(),
@@ -1529,14 +1589,40 @@ impl AdsService {
             receipt_id: None,
         };
 
-        // 1. Commit IN_FLIGHT attempt BEFORE sending.
-        if let Err(err) = self.store.record_auto_mutation_attempt(&attempt).await {
-            return GuardedWriteOutcome::Denied {
-                reason: format!("not sent: failed to record automatic mutation attempt: {err}"),
-                reason_ids: vec!["ads_attempt_persist_error".to_owned()],
-                error_code: Some("ICY_ADS_RECORD_FAILED".to_owned()),
-                canonical_args_sha256: canonical_args_sha256_bytes,
-            };
+        // 1. Atomically enforce whole-account + per-entity 24h limits (counting EXECUTED,
+        // UNKNOWN, and IN_FLIGHT across processes) and commit IN_FLIGHT attempt BEFORE sending.
+        let rate_limits = build_attempt_rate_limits(&limits);
+        match self
+            .store
+            .record_auto_mutation_attempt_checked(&attempt, &rate_limits, now, |snapshot| {
+                recheck_cedar_with_transactional_snapshot(
+                    &active_bundle,
+                    &principal,
+                    &preflight,
+                    PolicyTier::Auto,
+                    snapshot,
+                )
+            })
+            .await
+        {
+            Ok(AutoAttemptRecordOutcome::Recorded(_)) => {}
+            Ok(AutoAttemptRecordOutcome::LimitExceeded(rej)) => {
+                let api_err = map_limit_rejection_to_api_error(rej);
+                return GuardedWriteOutcome::Denied {
+                    reason: api_err.message,
+                    reason_ids: api_err.reason_ids,
+                    error_code: Some(api_err.error_code),
+                    canonical_args_sha256: canonical_args_sha256_bytes,
+                };
+            }
+            Err(err) => {
+                return GuardedWriteOutcome::Denied {
+                    reason: format!("not sent: failed to record automatic mutation attempt: {err}"),
+                    reason_ids: vec!["ads_attempt_persist_error".to_owned()],
+                    error_code: Some("ICY_ADS_RECORD_FAILED".to_owned()),
+                    canonical_args_sha256: canonical_args_sha256_bytes,
+                };
+            }
         }
 
         // 2. Commit icy's own signed `sent` receipt BEFORE sending.
@@ -1788,7 +1874,27 @@ impl AdsService {
             })
             .unwrap_or_else(|| (action.map(AdsAction::entity_type), None, None));
 
-        let current_amount_cents = self.cached_stage_current_amount(&row.stage_id);
+        let current_amount_cents = Some(row.staged_current_amount_cents);
+        let projected_rule_budget_cents =
+            match (row.staged_rule_budget_cents, new_amount_cents, action) {
+                (Some(rule_cents), Some(new_cents), Some(AdsAction::UpdateCampaignBudget)) => {
+                    compute_effective_budget(
+                        row.staged_current_amount_cents,
+                        Some(rule_cents),
+                        new_cents,
+                    )
+                    .ok()
+                    .and_then(|calc| calc.projected_rule_budget_cents)
+                }
+                _ => None,
+            };
+        let bid_settings: Option<CampaignBidSettings> = row
+            .staged_bid_settings_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let is_decrease =
+            new_amount_cents.is_some_and(|new_cents| new_cents < row.staged_current_amount_cents);
+
         StageDetailView {
             stage_id: row.stage_id,
             status: row.status,
@@ -1806,6 +1912,12 @@ impl AdsService {
             entity_id,
             current_amount_cents,
             new_amount_cents,
+            highest_bid_cents: row.staged_highest_bid_cents,
+            rule_budget_cents: row.staged_rule_budget_cents,
+            projected_rule_budget_cents,
+            bid_settings,
+            is_decrease: Some(is_decrease),
+            totp_allowed: Some(is_decrease),
         }
     }
 
@@ -1873,10 +1985,11 @@ impl AdsService {
             ));
         }
 
-        let expected_challenge = compute_approval_challenge_sha256(
+        let expected_challenge = compute_stage_challenge_sha256(
             &row.stage_id,
             &row.canonical_args_sha256,
             &row.policy_bundle_sha256,
+            &row.seen_values(),
         );
         if expected_challenge != row.challenge_sha256 {
             return Err(AdsApiError::new(
@@ -1900,8 +2013,21 @@ impl AdsService {
             ));
         }
 
-        // STEP 2: Verify proof and immediately commit single-use replay guards (nonce + counter / TOTP window).
-        let approval_record = self.verify_stage_approval_proof(&row, body, now).await?;
+        // For hardware security keys, verify the proof and burn its single-use nonce/counter
+        // immediately in Step 2. For TOTP (Item E), defer proof verification until AFTER reading
+        // live numbers under the profile lock so increases are refused before any code is checked
+        // or consumed.
+        let mut deferred_totp: Option<ApproveStageBody> = None;
+        let mut verified_approval: Option<ApprovalRecord> = None;
+        match body {
+            ApproveStageBody::Totp { .. } => {
+                deferred_totp = Some(body);
+            }
+            hw_body => {
+                verified_approval =
+                    Some(self.verify_stage_approval_proof(&row, hw_body, now).await?);
+            }
+        }
 
         // STEP 3: Acquire per-pinned-profile async lock and re-validate live state + both Cedar tiers.
         let profile_guard = self.profile_lock(&row.pinned_profile_id).lock_owned().await;
@@ -2018,6 +2144,23 @@ impl AdsService {
             )
         })?;
 
+        // Item E: For TOTP approvals, decide from live numbers BEFORE checking or consuming the code.
+        if let Some(totp_body) = deferred_totp {
+            check_totp_allowed_for_live_preflight(&preflight)?;
+            // Also verify Item D before consuming the TOTP window so stale items don't burn a code.
+            verify_live_matches_staged(&latest_row, &preflight)?;
+            verified_approval = Some(
+                self.verify_stage_approval_proof(&latest_row, totp_body, now_locked)
+                    .await?,
+            );
+        } else {
+            // Item D: Refuse if any live value (current amount, highest bid, rule value) differs
+            // from what the approver saw and signed.
+            verify_live_matches_staged(&latest_row, &preflight)?;
+        }
+
+        let approval_record = verified_approval.expect("approval_record set above");
+
         if preflight.global_freeze() {
             return Err(AdsApiError::new(
                 http::StatusCode::FORBIDDEN,
@@ -2026,6 +2169,9 @@ impl AdsService {
             )
             .with_reasons(vec!["global-freeze-all-writes".to_owned()]));
         }
+
+        // Item B: Whole-account 24h caps apply to approved changes too; an approval can't exceed them.
+        check_account_increase_limits_api(&preflight, &limits)?;
 
         // Re-evaluate BOTH Cedar tiers fail-closed.
         let (cedar_req, cedar_entities) = active_bundle
@@ -2093,6 +2239,8 @@ impl AdsService {
             let _lock = profile_guard;
             svc.claim_send_and_finalize_stage(
                 latest_row,
+                principal,
+                limits,
                 parsed_req,
                 preflight,
                 active_bundle,
@@ -2120,6 +2268,8 @@ impl AdsService {
     async fn claim_send_and_finalize_stage(
         &self,
         row: StageOutboxRow,
+        principal: AdsAgentPrincipal,
+        limits: AdsAccountLimits,
         parsed_req: ParsedAdsRequest,
         preflight: AdsPreflight,
         active_bundle: Arc<ActiveAdsPolicyBundle>,
@@ -2178,6 +2328,7 @@ impl AdsService {
             entity_type: parsed_req.entity_type(),
             entity_id: parsed_req.entity_id().to_owned(),
             delta_bps: preflight.delta_bps(),
+            delta_cents: preflight.delta_cents(),
             canonical_args_json: row.canonical_args_json.clone(),
             canonical_args_sha256: row.canonical_args_sha256.clone(),
             policy_bundle_sha256: active_bundle.metadata.policy_bundle_sha256.clone(),
@@ -2191,10 +2342,20 @@ impl AdsService {
             receipt_id: None,
         };
 
-        // STEP 4a: Atomic `PENDING -> APPROVED` + `IN_FLIGHT` attempt in one BEGIN IMMEDIATE tx.
+        // STEP 4a: Atomic 24h limit enforcement + `PENDING -> APPROVED` + `IN_FLIGHT` attempt
+        // in one `BEGIN IMMEDIATE` transaction (safe across multiple icy processes on one icy.db).
+        let rate_limits = build_attempt_rate_limits(&limits);
         match self
             .store
-            .claim_stage_and_record_attempt(&attempt, claim_now)
+            .claim_stage_and_record_attempt_checked(&attempt, &rate_limits, claim_now, |snapshot| {
+                recheck_cedar_with_transactional_snapshot(
+                    &active_bundle,
+                    &principal,
+                    &preflight,
+                    PolicyTier::Stage,
+                    snapshot,
+                )
+            })
             .await
             .map_err(|e| AdsApiError::from_local(LocalError::Store(e)))?
         {
@@ -2226,6 +2387,9 @@ impl AdsService {
                     "ICY_ADS_STAGE_ALREADY_RESOLVED",
                     format!("staged Amazon Ads item was already claimed or resolved ({status})"),
                 ));
+            }
+            StageClaimOutcome::LimitExceeded(rej) => {
+                return Err(map_limit_rejection_to_api_error(rej));
             }
         }
 
@@ -2505,8 +2669,10 @@ impl AdsService {
                     )
                     .await
                     .map_err(AdsApiError::from_totp)?;
-                Ok(verified
-                    .into_approval_record(row.stage_id.clone(), row.challenge_sha256.clone()))
+                let mut record = verified
+                    .into_approval_record(row.stage_id.clone(), row.challenge_sha256.clone());
+                record.seen_values = Some(row.seen_values());
+                Ok(record)
             }
         }
     }
@@ -2547,6 +2713,7 @@ impl AdsService {
             approver_id: verified.approver_id,
             approved_at_utc: format_utc(now),
             challenge_sha256: row.challenge_sha256.clone(),
+            seen_values: Some(row.seen_values()),
             fido2: Some(verified.fido2),
             totp_window_unix: None,
         })

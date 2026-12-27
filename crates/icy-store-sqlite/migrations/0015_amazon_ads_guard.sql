@@ -25,9 +25,17 @@ CREATE TABLE IF NOT EXISTS stage_outbox (
     canonical_args_sha256   TEXT NOT NULL,
     policy_bundle_sha256    TEXT NOT NULL,
     schema_sha256           TEXT NOT NULL,
-    matched_policy_ids_json TEXT NOT NULL,
-    challenge_sha256        TEXT NOT NULL UNIQUE,
-    status                  TEXT NOT NULL CHECK (
+    matched_policy_ids_json     TEXT NOT NULL,
+    challenge_sha256            TEXT NOT NULL UNIQUE,
+    staged_current_amount_cents INTEGER NOT NULL CHECK (staged_current_amount_cents > 0),
+    staged_highest_bid_cents    INTEGER CHECK (
+        staged_highest_bid_cents IS NULL OR staged_highest_bid_cents > 0
+    ),
+    staged_rule_budget_cents    INTEGER CHECK (
+        staged_rule_budget_cents IS NULL OR staged_rule_budget_cents > 0
+    ),
+    staged_bid_settings_json    TEXT,
+    status                      TEXT NOT NULL CHECK (
         status IN ('PENDING', 'APPROVED', 'REJECTED', 'EXPIRED', 'EXECUTED', 'FAILED', 'UNKNOWN')
     ),
     created_at_utc          TEXT NOT NULL,
@@ -59,6 +67,7 @@ CREATE TABLE IF NOT EXISTS mutation_attempts (
     entity_type             TEXT NOT NULL CHECK (entity_type IN ('campaign', 'target')),
     entity_id               TEXT NOT NULL,
     delta_bps               INTEGER NOT NULL,
+    delta_cents             INTEGER NOT NULL DEFAULT 0,
     canonical_args_json     TEXT NOT NULL,
     canonical_args_sha256   TEXT NOT NULL,
     policy_bundle_sha256    TEXT NOT NULL,
@@ -77,6 +86,12 @@ CREATE TABLE IF NOT EXISTS mutation_attempts (
 CREATE INDEX IF NOT EXISTS idx_mutation_attempts_status
     ON mutation_attempts (status, started_at_utc);
 
+CREATE INDEX IF NOT EXISTS idx_mutation_attempts_profile_status_time
+    ON mutation_attempts (pinned_profile_id, status, started_at_utc);
+
+CREATE INDEX IF NOT EXISTS idx_mutation_attempts_entity_status_time
+    ON mutation_attempts (pinned_profile_id, entity_type, entity_id, status, started_at_utc);
+
 CREATE TABLE IF NOT EXISTS mutation_ledger_24h (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     profile_id      TEXT NOT NULL,
@@ -84,6 +99,7 @@ CREATE TABLE IF NOT EXISTS mutation_ledger_24h (
     entity_id       TEXT NOT NULL,
     tool_name       TEXT NOT NULL,
     delta_bps       INTEGER NOT NULL,
+    delta_cents     INTEGER NOT NULL DEFAULT 0,
     executed_at_utc TEXT NOT NULL,
     attempt_id      TEXT UNIQUE REFERENCES mutation_attempts (attempt_id)
 );

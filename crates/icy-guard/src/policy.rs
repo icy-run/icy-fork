@@ -58,6 +58,24 @@ when {
 };
 "#;
 
+const REF_BUDGET_INCREASE_WITHIN_MAX_SRC: &str = r#"
+permit (principal, action == Action::"postupdate_campaign_budget", resource)
+when {
+    !(context.new_budget_cents > context.current_budget_cents &&
+      (context.effective_new_budget_cents > resource.max_daily_budget_cents ||
+       context.new_budget_cents > resource.max_daily_budget_cents))
+};
+"#;
+
+const REF_BID_INCREASE_HIGHEST_WITHIN_MAX_CPC_SRC: &str = r#"
+permit (principal, action == Action::"postupdate_target_bid", resource)
+when {
+    !(context.new_bid_cents > context.current_bid_cents &&
+      (context.highest_possible_bid_cents > resource.max_cpc_cents ||
+       context.new_bid_cents > resource.max_cpc_cents))
+};
+"#;
+
 /// Parses a Cedar schema string (`.cedarschema`) into a [`Schema`].
 pub fn parse_schema(src: &str) -> Result<Schema, PolicyError> {
     let (schema, _warnings) = Schema::from_cedarschema_str(src)
@@ -500,6 +518,7 @@ pub fn build_cedar_request_and_entities(
                 "header_profile_id": p.header_profile_id,
                 "current_budget_cents": p.current_budget_cents,
                 "new_budget_cents": p.new_budget_cents,
+                "effective_new_budget_cents": p.effective_new_budget_cents,
                 "delta_bps": p.delta_bps,
                 "rolling_24h_increase_bps": p.rolling_24h_increase_bps,
                 "min_asin_days_of_supply": p.min_asin_days_of_supply,
@@ -540,6 +559,7 @@ pub fn build_cedar_request_and_entities(
                 "header_profile_id": p.header_profile_id,
                 "current_bid_cents": p.current_bid_cents,
                 "new_bid_cents": p.new_bid_cents,
+                "highest_possible_bid_cents": p.highest_possible_bid_cents,
                 "abs_delta_bps": p.abs_delta_bps,
                 "target_updates_24h": p.target_updates_24h,
                 "lookback_14d_clicks": p.lookback_14d_clicks,
@@ -665,6 +685,12 @@ pub async fn prove_policy_invariants_with_solver<S: Solver>(
     })?;
     let ref_no_low_stock = PolicySet::from_str(REF_NO_LOW_STOCK_BUDGET_INCREASE_SRC)
         .map_err(|err| PolicyError::ProofFailed(format!("internal low-stock ref error: {err}")))?;
+    let ref_budget_max = PolicySet::from_str(REF_BUDGET_INCREASE_WITHIN_MAX_SRC)
+        .map_err(|err| PolicyError::ProofFailed(format!("internal budget-max ref error: {err}")))?;
+    let ref_bid_highest_max = PolicySet::from_str(REF_BID_INCREASE_HIGHEST_WITHIN_MAX_CPC_SRC)
+        .map_err(|err| {
+            PolicyError::ProofFailed(format!("internal bid-highest-max ref error: {err}"))
+        })?;
 
     let req_envs: Vec<RequestEnv> = schema.request_envs().collect();
     if req_envs.is_empty() {
@@ -760,6 +786,7 @@ pub async fn prove_policy_invariants_with_solver<S: Solver>(
         checked_invariants += 1;
 
         // Invariant 4: budget increases under low stock (<14 days) or lost buy box are never allowed.
+        // Invariant 5: budget increases whose effective (rule-scaled) budget exceeds max_daily_budget_cents are never allowed.
         if action_str == "postupdate_campaign_budget" {
             let compiled_low_stock =
                 CompiledPolicySet::compile(&ref_no_low_stock, req_env, &compiled_schema).map_err(
@@ -780,6 +807,54 @@ pub async fn prove_policy_invariants_with_solver<S: Solver>(
             if let Some(env) = cex {
                 return Err(PolicyError::ProofFailed(format!(
                     "invariant 'low-stock-increase-never-allowed' violated for {req_env:?}: {env}"
+                )));
+            }
+            checked_invariants += 1;
+
+            let compiled_budget_max =
+                CompiledPolicySet::compile(&ref_budget_max, req_env, &compiled_schema).map_err(
+                    |err| {
+                        PolicyError::ProofFailed(format!(
+                            "failed to compile budget-max reference for {req_env:?}: {err}"
+                        ))
+                    },
+                )?;
+            let cex = compiler
+                .check_implies_with_counterexample_opt(&compiled_candidate, &compiled_budget_max)
+                .await
+                .map_err(|err| {
+                    PolicyError::ProofFailed(format!(
+                        "cvc5 error proving budget-increase-within-max for {req_env:?}: {err}"
+                    ))
+                })?;
+            if let Some(env) = cex {
+                return Err(PolicyError::ProofFailed(format!(
+                    "invariant 'budget-increase-within-max' violated for {req_env:?}: {env}"
+                )));
+            }
+            checked_invariants += 1;
+        }
+
+        // Invariant 6: bid increases whose highest possible bid exceeds max_cpc_cents are never allowed.
+        if action_str == "postupdate_target_bid" {
+            let compiled_bid_max =
+                CompiledPolicySet::compile(&ref_bid_highest_max, req_env, &compiled_schema)
+                    .map_err(|err| {
+                        PolicyError::ProofFailed(format!(
+                            "failed to compile bid-highest-max reference for {req_env:?}: {err}"
+                        ))
+                    })?;
+            let cex = compiler
+                .check_implies_with_counterexample_opt(&compiled_candidate, &compiled_bid_max)
+                .await
+                .map_err(|err| {
+                    PolicyError::ProofFailed(format!(
+                        "cvc5 error proving bid-increase-highest-within-max-cpc for {req_env:?}: {err}"
+                    ))
+                })?;
+            if let Some(env) = cex {
+                return Err(PolicyError::ProofFailed(format!(
+                    "invariant 'bid-increase-highest-within-max-cpc' violated for {req_env:?}: {env}"
                 )));
             }
             checked_invariants += 1;

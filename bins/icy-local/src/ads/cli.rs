@@ -218,7 +218,9 @@ pub fn run_verify_receipts(
 
     match report.exit {
         PacketVerifyExit::Verified => Ok(text),
-        PacketVerifyExit::HardwareUnchecked | PacketVerifyExit::Failed => Err(LocalError::Exit {
+        PacketVerifyExit::HardwareUnchecked
+        | PacketVerifyExit::Unknown
+        | PacketVerifyExit::Failed => Err(LocalError::Exit {
             code: report.exit.exit_code(),
             stderr: text,
         }),
@@ -626,6 +628,7 @@ mod tests {
                 signature_b64url: URL_SAFE_NO_PAD.encode(sig_der.as_bytes()),
             }),
             totp_window_unix: None,
+            seen_values: None,
         }
     }
 
@@ -795,8 +798,8 @@ mod tests {
         let (r2, jcs2, sig2) =
             sign_receipt_with_jcs(p2, spend_kp.signing_key(), &spend_kp.key_id()).unwrap();
 
-        // Receipt 3: TOTP approval on same profile.
-        let args3 = json!({"campaign_id": "camp-1", "new_budget_cents": 18000});
+        // Receipt 3: TOTP approval (decrease — Item E forbids TOTP for increases) on same profile.
+        let args3 = json!({"campaign_id": "camp-1", "new_budget_cents": 6000});
         let args3_sha = canonical_jcs_sha256(&args3).unwrap();
         let approval3 = ApprovalRecord {
             stage_id: "stage-3".to_owned(),
@@ -810,15 +813,21 @@ mod tests {
             ),
             fido2: None,
             totp_window_unix: Some(1_798_333_500),
+            seen_values: None,
         };
-        let p3 = build_payload(
+        let mut p3 = build_payload(
             "rec-3",
             "prof-1",
             Some(r2.signature.payload_sha256.clone()),
-            18000,
+            6000,
             Some(approval3),
             &policy_bundle,
         );
+        p3.preflight_context = json!({
+            "current_budget_cents": 10000,
+            "new_budget_cents": 6000,
+            "delta_bps": -4000
+        });
         let (r3, jcs3, sig3) =
             sign_receipt_with_jcs(p3, spend_kp.signing_key(), &spend_kp.key_id()).unwrap();
 
@@ -1178,5 +1187,108 @@ mod tests {
         .await
         .expect_err("corrupt payload_jcs row must fail export");
         assert!(err.to_string().contains("corrupt"));
+    }
+
+    #[test]
+    fn run_verify_receipts_enforces_totp_decrease_only_exit_1_and_missing_amounts_exit_2() {
+        let dir = tempdir().expect("tempdir");
+        let kp = SpendReceiptKeyPair::generate();
+        let verifier = TestFido2Verifier;
+        let bundle_sha = sha256_hex(b"policy-bundle");
+
+        // 1. TOTP-approved increase must fail with exit 1.
+        let args_inc = json!({"campaign_id": "camp-1", "new_budget_cents": 15000});
+        let app_inc = ApprovalRecord {
+            stage_id: "stage-totp-inc".to_owned(),
+            method: "totp".to_owned(),
+            approver_id: "bob".to_owned(),
+            approved_at_utc: "2026-12-27T01:05:00Z".to_owned(),
+            challenge_sha256: compute_approval_challenge_sha256(
+                "stage-totp-inc",
+                &canonical_jcs_sha256(&args_inc).unwrap(),
+                &bundle_sha,
+            ),
+            fido2: None,
+            totp_window_unix: Some(1_798_333_500),
+            seen_values: None,
+        };
+        let p_inc = build_payload(
+            "rec-totp-inc",
+            "prof-1",
+            None,
+            15000,
+            Some(app_inc),
+            &bundle_sha,
+        );
+        let (r_inc, _, _) = sign_receipt_with_jcs(p_inc, kp.signing_key(), &kp.key_id()).unwrap();
+        let inc_path = dir.path().join("totp-inc.jsonl");
+        fs::write(&inc_path, format_receipts_ndjson(&[r_inc]).unwrap()).unwrap();
+
+        let err = run_verify_receipts(
+            &VerifyReceiptsArgs {
+                packet: inc_path,
+                pubkey_b64url: kp.public_key_b64url(),
+                approver_keys: None,
+                profile_id: None,
+                expect_head: None,
+            },
+            &verifier,
+        )
+        .expect_err("TOTP increase must fail verify-receipts");
+        match err {
+            LocalError::Exit { code, stderr } => {
+                assert_eq!(code, 1);
+                assert!(stderr.to_lowercase().contains("totp"), "stderr={stderr}");
+            }
+            other => panic!("expected Exit(1), got {other:?}"),
+        }
+
+        // 2. TOTP-approved receipt missing preflight amounts must exit 2 (Unknown).
+        let args_unk = json!({"campaign_id": "camp-1", "new_budget_cents": 6000});
+        let app_unk = ApprovalRecord {
+            stage_id: "stage-totp-unk".to_owned(),
+            method: "totp".to_owned(),
+            approver_id: "bob".to_owned(),
+            approved_at_utc: "2026-12-27T01:06:00Z".to_owned(),
+            challenge_sha256: compute_approval_challenge_sha256(
+                "stage-totp-unk",
+                &canonical_jcs_sha256(&args_unk).unwrap(),
+                &bundle_sha,
+            ),
+            fido2: None,
+            totp_window_unix: Some(1_798_333_530),
+            seen_values: None,
+        };
+        let mut p_unk = build_payload(
+            "rec-totp-unk",
+            "prof-1",
+            None,
+            6000,
+            Some(app_unk),
+            &bundle_sha,
+        );
+        p_unk.preflight_context = json!({});
+        let (r_unk, _, _) = sign_receipt_with_jcs(p_unk, kp.signing_key(), &kp.key_id()).unwrap();
+        let unk_path = dir.path().join("totp-unk.jsonl");
+        fs::write(&unk_path, format_receipts_ndjson(&[r_unk]).unwrap()).unwrap();
+
+        let err = run_verify_receipts(
+            &VerifyReceiptsArgs {
+                packet: unk_path,
+                pubkey_b64url: kp.public_key_b64url(),
+                approver_keys: None,
+                profile_id: None,
+                expect_head: None,
+            },
+            &verifier,
+        )
+        .expect_err("TOTP without amounts must exit 2");
+        match err {
+            LocalError::Exit { code, stderr } => {
+                assert_eq!(code, 2);
+                assert!(stderr.contains("UNKNOWN:"), "stderr={stderr}");
+            }
+            other => panic!("expected Exit(2), got {other:?}"),
+        }
     }
 }

@@ -22,7 +22,7 @@ async fn prove_auto_and_stage_invariants() {
         .await
         .expect("auto.cedar must satisfy all cvc5 invariants");
     assert_eq!(auto_report.checked_request_envs, 3);
-    assert_eq!(auto_report.checked_invariants, 8);
+    assert_eq!(auto_report.checked_invariants, 10);
 
     let stage_policies =
         PolicySet::from_str(EMBEDDED_STAGE_POLICY_SRC).expect("stage.cedar parses");
@@ -30,7 +30,7 @@ async fn prove_auto_and_stage_invariants() {
         .await
         .expect("stage.cedar must satisfy all cvc5 invariants");
     assert_eq!(stage_report.checked_request_envs, 3);
-    assert_eq!(stage_report.checked_invariants, 8);
+    assert_eq!(stage_report.checked_invariants, 10);
 
     // Also exercise the PolicyTierVerifier trait used by hot-reload and startup checks.
     let verifier = Cvc5PolicyTierVerifier::new();
@@ -233,6 +233,122 @@ when {
     assert!(
         matches!(&err, PolicyError::ProofFailed(msg) if msg.contains("frozen-never-allowed")),
         "expected frozen-never-allowed violation on Target env, got {err:?}"
+    );
+
+    // 11. Weakening highest_possible_bid_cents cap in auto.cedar must be caught by cvc5.
+    let no_highest_bid_cap_auto = EMBEDDED_AUTO_POLICY_SRC
+        .replace(
+            r#"@id("forbid-bid-increase-over-max-cpc")
+forbid (principal, action == Action::"postupdate_target_bid", resource)
+when {
+    context.new_bid_cents > context.current_bid_cents &&
+    (context.highest_possible_bid_cents > resource.max_cpc_cents ||
+     context.new_bid_cents > resource.max_cpc_cents)
+};"#,
+            "",
+        )
+        .replace(
+            "context.highest_possible_bid_cents <= resource.max_cpc_cents",
+            "context.new_bid_cents <= resource.max_cpc_cents",
+        );
+    assert_ne!(
+        no_highest_bid_cap_auto, EMBEDDED_AUTO_POLICY_SRC,
+        "mutation must actually alter auto.cedar"
+    );
+    let err = verifier
+        .verify_candidate_policy(PolicyTier::Auto, &no_highest_bid_cap_auto)
+        .await
+        .expect_err("auto policy ignoring highest_possible_bid_cents must fail cvc5 proof");
+    assert!(
+        matches!(&err, PolicyError::ProofFailed(msg) if msg.contains("bid-increase-highest-within-max-cpc")),
+        "expected bid-increase-highest-within-max-cpc violation, got {err:?}"
+    );
+
+    // 12. Weakening highest_possible_bid_cents cap in stage.cedar must be caught by cvc5.
+    let no_highest_bid_cap_stage = EMBEDDED_STAGE_POLICY_SRC
+        .replace(
+            r#"@id("stage-forbid-bid-increase-over-max-cpc")
+forbid (principal, action == Action::"postupdate_target_bid", resource)
+when {
+    context.new_bid_cents > context.current_bid_cents &&
+    (context.highest_possible_bid_cents > resource.max_cpc_cents ||
+     context.new_bid_cents > resource.max_cpc_cents)
+};"#,
+            "",
+        )
+        .replace(
+            "context.highest_possible_bid_cents <= resource.max_cpc_cents",
+            "context.new_bid_cents <= resource.max_cpc_cents",
+        );
+    assert_ne!(
+        no_highest_bid_cap_stage, EMBEDDED_STAGE_POLICY_SRC,
+        "mutation must actually alter stage.cedar"
+    );
+    let err = verifier
+        .verify_candidate_policy(PolicyTier::Stage, &no_highest_bid_cap_stage)
+        .await
+        .expect_err("stage policy ignoring highest_possible_bid_cents must fail cvc5 proof");
+    assert!(
+        matches!(&err, PolicyError::ProofFailed(msg) if msg.contains("bid-increase-highest-within-max-cpc")),
+        "expected bid-increase-highest-within-max-cpc violation on stage, got {err:?}"
+    );
+
+    // 13. Weakening effective_new_budget_cents cap in auto.cedar must be caught by cvc5.
+    let no_effective_budget_cap_auto = EMBEDDED_AUTO_POLICY_SRC
+        .replace(
+            r#"@id("forbid-budget-increase-over-max")
+forbid (principal, action == Action::"postupdate_campaign_budget", resource)
+when {
+    context.new_budget_cents > context.current_budget_cents &&
+    (context.effective_new_budget_cents > resource.max_daily_budget_cents ||
+     context.new_budget_cents > resource.max_daily_budget_cents)
+};"#,
+            "",
+        )
+        .replace(
+            "context.effective_new_budget_cents <= resource.max_daily_budget_cents",
+            "context.new_budget_cents <= resource.max_daily_budget_cents",
+        );
+    assert_ne!(
+        no_effective_budget_cap_auto, EMBEDDED_AUTO_POLICY_SRC,
+        "mutation must actually alter auto.cedar"
+    );
+    let err = verifier
+        .verify_candidate_policy(PolicyTier::Auto, &no_effective_budget_cap_auto)
+        .await
+        .expect_err("auto policy ignoring effective_new_budget_cents must fail cvc5 proof");
+    assert!(
+        matches!(&err, PolicyError::ProofFailed(msg) if msg.contains("budget-increase-within-max")),
+        "expected budget-increase-within-max violation, got {err:?}"
+    );
+
+    // 14. Weakening effective_new_budget_cents cap in stage.cedar must be caught by cvc5.
+    let no_effective_budget_cap_stage = EMBEDDED_STAGE_POLICY_SRC
+        .replace(
+            r#"@id("stage-forbid-budget-increase-over-max")
+forbid (principal, action == Action::"postupdate_campaign_budget", resource)
+when {
+    context.new_budget_cents > context.current_budget_cents &&
+    (context.effective_new_budget_cents > resource.max_daily_budget_cents ||
+     context.new_budget_cents > resource.max_daily_budget_cents)
+};"#,
+            "",
+        )
+        .replace(
+            "context.effective_new_budget_cents <= resource.max_daily_budget_cents",
+            "context.new_budget_cents <= resource.max_daily_budget_cents",
+        );
+    assert_ne!(
+        no_effective_budget_cap_stage, EMBEDDED_STAGE_POLICY_SRC,
+        "mutation must actually alter stage.cedar"
+    );
+    let err = verifier
+        .verify_candidate_policy(PolicyTier::Stage, &no_effective_budget_cap_stage)
+        .await
+        .expect_err("stage policy ignoring effective_new_budget_cents must fail cvc5 proof");
+    assert!(
+        matches!(&err, PolicyError::ProofFailed(msg) if msg.contains("budget-increase-within-max")),
+        "expected budget-increase-within-max violation on stage, got {err:?}"
     );
 }
 
