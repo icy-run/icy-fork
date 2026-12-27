@@ -32,21 +32,30 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use clap::Parser as _;
-use icy_config::compile_and_verify;
-use icy_guard::fido2::{AUTH_DATA_FLAG_UP, AUTH_DATA_FLAG_UV};
+use icy_config::{ReceiptsConfig, SlackConfig, compile_and_verify};
+use icy_guard::fido2::{AUTH_DATA_FLAG_UP, AUTH_DATA_FLAG_UV, HardwareFido2Verifier};
+use icy_guard::packet::format_receipts_ndjson;
+use icy_guard::spend_receipt::receipt_from_row;
 use icy_guard::{
     AttemptStatus, ERROR_CODE_ADS_ACTION_STAGED, FIDO2_RP_ID, Fido2CredentialRecord,
     MutationAttemptRow, NoncePurpose, PolicyTier, SignedSpendReceipt, StageOutboxRow,
     StageSeenValues, StageStatus, canonical_jcs_sha256, compute_stage_challenge_sha256,
     compute_unfreeze_signing_digest, sha256_32,
+};
+use icy_local::ads::changes::{
+    GovernanceProposalPayload, compute_proposal_jcs_and_hash,
+};
+use icy_local::ads::cli::{
+    OutsideChangesArgs, VerifyReceiptsArgs, run_outside_changes, verify_receipts_report,
+    verify_receipts_with_copy_heads,
 };
 use icy_local::ads::token::{LwaTokenManager, MapEnvLookup};
 use icy_local::ads::totp::generate_totp_code;
@@ -54,8 +63,11 @@ use icy_local::ads::usb::{
     AdsApproveUsbArgs, IssuedAdsNonceResponse, UsbCtap2Assertion, UsbFido2Signer,
     run_ads_approve_usb_with_deps,
 };
-use icy_local::ads::{AdsGatewayOptions, AdsService};
+use icy_local::ads::{AdsGatewayOptions, AdsService, OutsideChangesReport};
+use icy_local::doctor::{CheckStatus, DoctorOptions, run_doctor_audit};
 use icy_local::ingress::sha256_token_hex;
+use icy_local::receipts::{GitHubCopy, spend_receipt_profile_hash, verify_log_with_spend_copy};
+use icy_local::slack::SlackChannel;
 use icy_local::{
     Cli, DeviceKeyPair, FreezeLatch, Gateway, GatewayOptions, LocalError, ServerConfig,
     execute_cli, serve_on_listener,
@@ -66,7 +78,8 @@ use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature as P256Sig, SigningKey as P256SigningKey};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -90,6 +103,12 @@ const TEST_AAGUID: &str = "2fc0579f-8113-47ea-b116-bb5a8db9202a";
 struct FakeAmazonState {
     /// Live campaign daily budgets in exact integer cents (`campaignId -> (portfolio_id, cents)`).
     campaigns: Mutex<BTreeMap<String, (Option<String>, i64)>>,
+    /// Optional active `monetaryBudget.ruleValue` per campaign in cents.
+    campaign_rule_values: Mutex<BTreeMap<String, i64>>,
+    /// Optional custom `optimizations.bidSettings` JSON per campaign (defaults to MANUAL).
+    campaign_bid_settings: Mutex<BTreeMap<String, Value>>,
+    /// Ad groups (`adGroupId -> (campaignId, defaultBidCents)`).
+    ad_groups: Mutex<BTreeMap<String, (String, i64)>>,
     /// Live target bids in exact integer cents (`targetId -> (campaign_id, cents)`).
     targets: Mutex<BTreeMap<String, (String, i64)>>,
     /// Recorded write calls (`(tool_name, args)`).
@@ -109,11 +128,16 @@ impl FakeAmazonState {
             "camp-1".to_owned(),
             (Some(ALLOWED_PORTFOLIO_ID.to_owned()), 10_000), // $100.00
         );
+        let mut ad_groups = BTreeMap::new();
+        ad_groups.insert("ag-1".to_owned(), ("camp-1".to_owned(), 100));
         let mut targets = BTreeMap::new();
         targets.insert("tgt-1".to_owned(), ("camp-1".to_owned(), 100)); // $1.00
 
         Self {
             campaigns: Mutex::new(campaigns),
+            campaign_rule_values: Mutex::new(BTreeMap::new()),
+            campaign_bid_settings: Mutex::new(BTreeMap::new()),
+            ad_groups: Mutex::new(ad_groups),
             targets: Mutex::new(targets),
             write_calls: Mutex::new(Vec::new()),
             write_delay: Mutex::new(Duration::ZERO),
@@ -127,6 +151,33 @@ impl FakeAmazonState {
         let entry = guard
             .entry(campaign_id.to_owned())
             .or_insert_with(|| (Some(ALLOWED_PORTFOLIO_ID.to_owned()), cents));
+        entry.1 = cents;
+    }
+
+    fn set_campaign_rule_value_cents(&self, campaign_id: &str, rule_cents: Option<i64>) {
+        let mut guard = self.campaign_rule_values.lock().unwrap();
+        match rule_cents {
+            Some(v) => {
+                guard.insert(campaign_id.to_owned(), v);
+            }
+            None => {
+                guard.remove(campaign_id);
+            }
+        }
+    }
+
+    fn set_campaign_bid_settings(&self, campaign_id: &str, settings: Value) {
+        self.campaign_bid_settings
+            .lock()
+            .unwrap()
+            .insert(campaign_id.to_owned(), settings);
+    }
+
+    fn set_target_bid_cents(&self, target_id: &str, cents: i64) {
+        let mut guard = self.targets.lock().unwrap();
+        let entry = guard
+            .entry(target_id.to_owned())
+            .or_insert_with(|| ("camp-1".to_owned(), cents));
         entry.1 = cents;
     }
 
@@ -253,6 +304,7 @@ async fn handle_fake_amazon_mcp(
         "tools/list" => {
             let tool_names = [
                 "campaign_management-query_campaign",
+                "campaign_management-query_ad_group",
                 "campaign_management-query_target",
                 "campaign_management-update_campaign_budget",
                 "campaign_management-update_target_bid",
@@ -334,37 +386,54 @@ async fn handle_fake_amazon_mcp(
 
             match tool {
                 "campaign_management-query_campaign" | "query_campaign" => {
-                    let cid = args
+                    let filter_id = args
                         .pointer("/body/campaignIdFilter/include/0")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let entry = state.campaigns.lock().unwrap().get(cid).cloned();
-                    let campaigns = match entry {
-                        Some((portfolio, cents)) => {
-                            let mut obj = json!({
-                                "campaignId": cid,
-                                "budgets": [{
-                                    "budgetType": "MONETARY",
-                                    "recurrenceTimePeriod": "DAILY",
-                                    "budgetValue": {
-                                        "monetaryBudgetValue": {
-                                            "monetaryBudget": { "value": format_cents_decimal(cents) }
-                                        }
-                                    }
-                                }],
-                                "optimizations": {
-                                    "bidSettings": {
-                                        "bidStrategy": "MANUAL",
-                                        "bidAdjustments": {}
+                        .and_then(Value::as_str);
+                    let campaigns_map = state.campaigns.lock().unwrap().clone();
+                    let rule_map = state.campaign_rule_values.lock().unwrap().clone();
+                    let bid_map = state.campaign_bid_settings.lock().unwrap().clone();
+                    let build_camp = |cid: &str, portfolio: Option<String>, cents: i64| {
+                        let mut monetary = json!({ "value": format_cents_decimal(cents) });
+                        if let Some(rule_cents) = rule_map.get(cid) {
+                            monetary["ruleValue"] = format_cents_decimal(*rule_cents);
+                        }
+                        let bid_settings = bid_map.get(cid).cloned().unwrap_or_else(|| {
+                            json!({
+                                "bidStrategy": "MANUAL",
+                                "bidAdjustments": {}
+                            })
+                        });
+                        let mut obj = json!({
+                            "campaignId": cid,
+                            "state": "ENABLED",
+                            "budgets": [{
+                                "budgetType": "MONETARY",
+                                "recurrenceTimePeriod": "DAILY",
+                                "budgetValue": {
+                                    "monetaryBudgetValue": {
+                                        "monetaryBudget": monetary
                                     }
                                 }
-                            });
-                            if let Some(pid) = portfolio {
-                                obj["portfolioId"] = json!(pid);
+                            }],
+                            "optimizations": {
+                                "bidSettings": bid_settings
                             }
-                            vec![obj]
+                        });
+                        if let Some(pid) = portfolio {
+                            obj["portfolioId"] = json!(pid);
                         }
-                        None => Vec::new(),
+                        obj
+                    };
+                    let campaigns: Vec<Value> = match filter_id {
+                        Some(cid) => campaigns_map
+                            .get(cid)
+                            .cloned()
+                            .map(|(p, c)| vec![build_camp(cid, p, c)])
+                            .unwrap_or_default(),
+                        None => campaigns_map
+                            .into_iter()
+                            .map(|(cid, (p, c))| build_camp(&cid, p, c))
+                            .collect(),
                     };
                     json!({
                         "jsonrpc": "2.0",
@@ -377,19 +446,76 @@ async fn handle_fake_amazon_mcp(
                         }
                     })
                 }
+                "campaign_management-query_ad_group" | "query_ad_group" => {
+                    let filter_id = args
+                        .pointer("/body/adGroupIdFilter/include/0")
+                        .and_then(Value::as_str);
+                    let ag_map = state.ad_groups.lock().unwrap().clone();
+                    let ad_groups: Vec<Value> = match filter_id {
+                        Some(agid) => ag_map
+                            .get(agid)
+                            .cloned()
+                            .map(|(camp_id, def_bid)| {
+                                vec![json!({
+                                    "adGroupId": agid,
+                                    "campaignId": camp_id,
+                                    "state": "ENABLED",
+                                    "bid": { "defaultBid": format_cents_decimal(def_bid) }
+                                })]
+                            })
+                            .unwrap_or_default(),
+                        None => ag_map
+                            .into_iter()
+                            .map(|(agid, (camp_id, def_bid))| {
+                                json!({
+                                    "adGroupId": agid,
+                                    "campaignId": camp_id,
+                                    "state": "ENABLED",
+                                    "bid": { "defaultBid": format_cents_decimal(def_bid) }
+                                })
+                            })
+                            .collect(),
+                    };
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string(&json!({ "adGroups": ad_groups })).unwrap()
+                            }]
+                        }
+                    })
+                }
                 "campaign_management-query_target" | "query_target" => {
-                    let tid = args
+                    let filter_id = args
                         .pointer("/body/targetIdFilter/include/0")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let entry = state.targets.lock().unwrap().get(tid).cloned();
-                    let targets = match entry {
-                        Some((camp_id, cents)) => vec![json!({
-                            "targetId": tid,
-                            "campaignId": camp_id,
-                            "bid": { "bid": format_cents_decimal(cents) }
-                        })],
-                        None => Vec::new(),
+                        .and_then(Value::as_str);
+                    let target_map = state.targets.lock().unwrap().clone();
+                    let targets: Vec<Value> = match filter_id {
+                        Some(tid) => target_map
+                            .get(tid)
+                            .cloned()
+                            .map(|(camp_id, cents)| {
+                                vec![json!({
+                                    "targetId": tid,
+                                    "campaignId": camp_id,
+                                    "state": "ENABLED",
+                                    "bid": { "bid": format_cents_decimal(cents) }
+                                })]
+                            })
+                            .unwrap_or_default(),
+                        None => target_map
+                            .into_iter()
+                            .map(|(tid, (camp_id, cents))| {
+                                json!({
+                                    "targetId": tid,
+                                    "campaignId": camp_id,
+                                    "state": "ENABLED",
+                                    "bid": { "bid": format_cents_decimal(cents) }
+                                })
+                            })
+                            .collect(),
                     };
                     json!({
                         "jsonrpc": "2.0",
@@ -2473,4 +2599,1404 @@ fn e2e_example_amazon_ads_config_and_context_parse_cleanly() {
     let snapshot: icy_guard::RetailContextSnapshot =
         serde_json::from_str(example_ctx).expect("examples/amazon-ads/ads-context.json parses");
     assert!(snapshot.profiles.contains_key("1234567890"));
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 end-to-end tests covering Items A through H (incl. restarts & two processes)
+// ---------------------------------------------------------------------------
+
+async fn start_gateway_server_with_extras(
+    toml_str: &str,
+    home_dir: &std::path::Path,
+    db_path: &std::path::Path,
+    lwa_url: &str,
+    upstream_timeout: Duration,
+    slack: Option<SlackChannel>,
+    outside_copy_configured: bool,
+    spend_receipt_notify: Option<Arc<tokio::sync::Notify>>,
+) -> (
+    SocketAddr,
+    Arc<Gateway>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let bundle = compile_and_verify(toml_str, None)
+        .await
+        .expect("compile config");
+    let ads_cfg = bundle.config.amazon_ads.clone().expect("amazon_ads config");
+
+    let (device_keypair, _) =
+        DeviceKeyPair::load_or_generate(home_dir, Some("dev-ads-e2e")).expect("device key");
+    let freeze_latch = Arc::new(
+        FreezeLatch::with_state_file(home_dir.join("freeze-state.json")).expect("freeze latch"),
+    );
+    let raw_store = SqliteStore::open(db_path).await.expect("open sqlite");
+    let store = raw_store
+        .with_receipts(
+            icy_receipt::ReceiptSigner::new(device_keypair.signing_key().clone()),
+            false,
+        )
+        .await
+        .expect("enable icy signed receipts");
+
+    let env_lookup = Arc::new(MapEnvLookup::from_pairs([
+        ("AMZ_ACME_CLIENT_ID", CLIENT_ID_SENTINEL),
+        ("AMZ_ACME_CLIENT_SECRET", CLIENT_SECRET_SENTINEL),
+        ("AMZ_ACME_REFRESH_TOKEN", REFRESH_TOKEN_SENTINEL),
+    ]));
+    let token_mgr = Arc::new(
+        LwaTokenManager::with_options(&ads_cfg, lwa_url, env_lookup, upstream_timeout)
+            .expect("lwa token manager"),
+    );
+
+    let options = GatewayOptions::new(device_keypair)
+        .with_freeze_latch(freeze_latch)
+        .with_upstream_timeout(upstream_timeout)
+        .with_db_path(db_path.to_path_buf())
+        .with_slack(slack)
+        .with_ads_options(AdsGatewayOptions {
+            home_dir: Some(home_dir.to_path_buf()),
+            lwa_token_manager: Some(token_mgr),
+            admin_token: Some(ADMIN_TOKEN.to_owned()),
+            outside_copy_configured,
+            spend_receipt_notify,
+            ..AdsGatewayOptions::default()
+        });
+
+    let (gateway, mut runtime) = Gateway::start(bundle, store, options)
+        .await
+        .expect("start gateway");
+
+    let server_cfg =
+        ServerConfig::for_gateway(&gateway).with_admin_token(Some(ADMIN_TOKEN.to_owned()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let gw_clone = Arc::clone(&gateway);
+    let task = tokio::spawn(async move {
+        let _ = serve_on_listener(listener, gw_clone, server_cfg, async {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+        runtime.shutdown().await;
+    });
+
+    (addr, gateway, shutdown_tx, task)
+}
+
+async fn raw_http_request(addr: SocketAddr, request_bytes: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("tcp connect");
+    stream
+        .write_all(request_bytes.as_bytes())
+        .await
+        .expect("write raw http");
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut buf)).await;
+    let raw = String::from_utf8_lossy(&buf).into_owned();
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, raw)
+}
+
+#[derive(Clone)]
+struct E2eFakeGitHub {
+    files: Arc<Mutex<BTreeMap<String, Value>>>,
+}
+
+impl E2eFakeGitHub {
+    fn new() -> Self {
+        Self {
+            files: Arc::default(),
+        }
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.files.lock().unwrap().keys().cloned().collect()
+    }
+
+    async fn serve(&self, token: &'static str) -> String {
+        async fn about(
+            State((_, tok)): State<(E2eFakeGitHub, &'static str)>,
+            headers: HeaderMap,
+        ) -> (StatusCode, axum::Json<Value>) {
+            if headers.get("authorization").and_then(|v| v.to_str().ok())
+                != Some(&format!("Bearer {tok}"))
+            {
+                return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
+            }
+            (StatusCode::OK, axum::Json(json!({ "private": true })))
+        }
+
+        async fn add(
+            State((gh, _)): State<(E2eFakeGitHub, &'static str)>,
+            AxumPath((_, _, path)): AxumPath<(String, String, String)>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            let mut files = gh.files.lock().unwrap();
+            if files.contains_key(&path) {
+                return StatusCode::UNPROCESSABLE_ENTITY;
+            }
+            files.insert(path, body);
+            StatusCode::CREATED
+        }
+
+        async fn check_file(
+            State((gh, _)): State<(E2eFakeGitHub, &'static str)>,
+            AxumPath((_, _, path)): AxumPath<(String, String, String)>,
+        ) -> StatusCode {
+            if gh.files.lock().unwrap().contains_key(&path) {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        }
+
+        async fn list(
+            State((gh, _)): State<(E2eFakeGitHub, &'static str)>,
+            AxumPath((_, _, sha)): AxumPath<(String, String, String)>,
+            Query(query): Query<BTreeMap<String, String>>,
+        ) -> (StatusCode, axum::Json<Value>) {
+            let paths = gh.paths();
+            if paths.is_empty() {
+                return (StatusCode::CONFLICT, axum::Json(json!({})));
+            }
+            let folder = if sha == "HEAD" {
+                String::new()
+            } else {
+                format!("{}/", sha.replace(':', "/"))
+            };
+            let recursive = query.contains_key("recursive");
+            let mut entries = BTreeMap::new();
+            for path in paths.iter().filter_map(|p| p.strip_prefix(&folder)) {
+                let mut end = 0;
+                while let Some(next) = path[end..].find('/') {
+                    let name = &path[..end + next];
+                    entries.insert(name.to_owned(), "tree");
+                    end += next + 1;
+                    if !recursive {
+                        break;
+                    }
+                }
+                if recursive || end == 0 {
+                    entries.insert(path.to_owned(), "blob");
+                }
+            }
+            let tree: Vec<Value> = entries
+                .iter()
+                .map(|(name, kind)| {
+                    json!({
+                        "path": name,
+                        "type": kind,
+                        "sha": format!("{folder}{name}").replace('/', ":")
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                axum::Json(json!({ "tree": tree, "truncated": false })),
+            )
+        }
+
+        let app = Router::new()
+            .route("/repos/{owner}/{repo}", get(about))
+            .route(
+                "/repos/{owner}/{repo}/contents/{*path}",
+                put(add).get(check_file),
+            )
+            .route("/repos/{owner}/{repo}/git/trees/{*sha}", get(list))
+            .with_state((self.clone(), token));
+        let addr = spawn_router(app).await;
+        format!("http://{addr}")
+    }
+}
+
+#[tokio::test]
+async fn e2e_item_a_and_e_highest_bid_rule_value_and_decrease_only_totp() {
+    let h = E2eHarness::start(Duration::from_secs(5), 86_400).await;
+    let hw_key = SoftwareHardwareKey::new("alice", "cred-item-ae", 0xA1);
+    hw_key.seed_in_db(h.gateway.store(), h.ads()).await;
+    let totp_secret = b"e2e-item-e-totp-secret-bytes-123".to_vec();
+    h.ads()
+        .totp_secrets()
+        .enroll_with_secret("bob", &totp_secret)
+        .expect("enroll bob totp");
+
+    // --- Item A (bid): $1.00 base + 900% placement + SALES_UP_AND_DOWN = $20.00 highest bid ---
+    h.amazon.state.set_campaign_bid_settings(
+        "camp-1",
+        json!({
+            "bidStrategy": "SALES_UP_AND_DOWN",
+            "bidAdjustments": {
+                "placementBidAdjustments": [
+                    { "placement": "TOP_OF_SEARCH", "percentage": 900 }
+                ]
+            }
+        }),
+    );
+    // Bid increase ($1.00 -> $1.05, highest = $21.00 > $3.00 max_cpc) MUST be refused.
+    let bid_inc = h
+        .mcp_call(
+            BOT_TOKEN,
+            "campaign_management-update_target_bid",
+            bid_args(ADVERTISER_ACCOUNT_ID, "tgt-1", 1.05),
+        )
+        .await;
+    assert!(
+        bid_inc.get("error").is_some(),
+        "highest bid $21 > $3 max_cpc must be denied: {bid_inc}"
+    );
+    assert_eq!(h.amazon.state.write_call_count(), 0);
+
+    // Bid decrease ($1.00 -> $0.90) is ALLOWED even though highest ($18.00) exceeds $3.00 max_cpc!
+    let bid_dec = h
+        .mcp_call(
+            BOT_TOKEN,
+            "campaign_management-update_target_bid",
+            bid_args(ADVERTISER_ACCOUNT_ID, "tgt-1", 0.90),
+        )
+        .await;
+    assert!(
+        bid_dec.get("result").is_some(),
+        "bid decrease above max_cpc must succeed: {bid_dec}"
+    );
+    assert_eq!(h.amazon.state.target_bid_cents("tgt-1"), 90);
+
+    // --- Item A (budget ruleValue): $100 base with $150 ruleValue scales +$300 increase to $600 > $500 max ---
+    h.amazon
+        .state
+        .set_campaign_rule_value_cents("camp-1", Some(15_000));
+    let over_rule = h
+        .mcp_call(
+            BOT_TOKEN,
+            "campaign_management-update_campaign_budget",
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 400.0),
+        )
+        .await;
+    assert!(
+        over_rule.get("error").is_some(),
+        "projected $600 ruleValue budget > $500 max must be denied: {over_rule}"
+    );
+
+    // --- Item E: Staged budget increase ($100 -> $150, projected $225 <= $500) refuses TOTP WITHOUT consuming code ---
+    let inc_stage = h
+        .mcp_call(
+            BOT_TOKEN,
+            "campaign_management-update_campaign_budget",
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 150.0),
+        )
+        .await;
+    assert_eq!(
+        inc_stage["error"]["data"]["error_code"],
+        json!(ERROR_CODE_ADS_ACTION_STAGED)
+    );
+    let inc_stage_id = inc_stage["error"]["data"]["stage_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // GET /v1/ads/stages/{id} exposes seen ruleValue, projected ruleValue, and totp_allowed=false.
+    let detail_resp = h
+        .http
+        .get(format!("{}/v1/ads/stages/{inc_stage_id}", h.base_url()))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail: Value = detail_resp.json().await.unwrap();
+    assert_eq!(detail["current_amount_cents"], json!(10_000));
+    assert_eq!(detail["rule_budget_cents"], json!(15_000));
+    assert_eq!(detail["projected_rule_budget_cents"], json!(22_500));
+    assert_eq!(detail["totp_allowed"], json!(false));
+
+    let inc_challenge = detail["challenge_sha256"].as_str().unwrap().to_owned();
+    let totp_code = generate_totp_code(&totp_secret, Utc::now().timestamp() as u64).unwrap();
+    let (totp_inc_status, totp_inc_body) = h
+        .approve_stage_raw(
+            &inc_stage_id,
+            json!({
+                "method": "totp",
+                "approver_id": "bob",
+                "code": totp_code,
+                "challenge_sha256": inc_challenge,
+            }),
+        )
+        .await;
+    assert_eq!(totp_inc_status, StatusCode::FORBIDDEN, "{totp_inc_body}");
+    assert_eq!(
+        totp_inc_body["error_code"],
+        json!("ICY_ADS_TOTP_FORBIDDEN_FOR_INCREASE")
+    );
+    assert_eq!(h.amazon.state.campaign_budget_cents("camp-1"), 10_000);
+
+    // Stage a budget DECREASE ($100 -> $50, -50% > auto -30% -> staged) and approve with the SAME TOTP code!
+    let dec_stage = h
+        .mcp_call(
+            BOT_TOKEN,
+            "campaign_management-update_campaign_budget",
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 50.0),
+        )
+        .await;
+    assert_eq!(
+        dec_stage["error"]["data"]["error_code"],
+        json!(ERROR_CODE_ADS_ACTION_STAGED)
+    );
+    let dec_stage_id = dec_stage["error"]["data"]["stage_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dec_detail: Value = h
+        .http
+        .get(format!("{}/v1/ads/stages/{dec_stage_id}", h.base_url()))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dec_detail["totp_allowed"], json!(true));
+    let (totp_dec_status, totp_dec_body) = h
+        .approve_stage_raw(
+            &dec_stage_id,
+            json!({
+                "method": "totp",
+                "approver_id": "bob",
+                "code": totp_code,
+                "challenge_sha256": dec_detail["challenge_sha256"],
+            }),
+        )
+        .await;
+    assert_eq!(totp_dec_status, StatusCode::OK, "{totp_dec_body}");
+    assert_eq!(h.amazon.state.campaign_budget_cents("camp-1"), 5_000);
+
+    // Hardware key approves a fresh staged increase ($50 -> $75) and records ruleValue in the receipt.
+    let inc2_stage = h
+        .mcp_call(
+            BOT_TOKEN,
+            "campaign_management-update_campaign_budget",
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 75.0),
+        )
+        .await;
+    let inc2_id = inc2_stage["error"]["data"]["stage_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let nonce = h
+        .issue_nonce(NoncePurpose::StageApprove, &inc2_id, "alice")
+        .await;
+    let proof = hw_key.sign_webauthn(
+        &h.localhost_origin(),
+        &nonce.public_key.as_ref().unwrap().challenge,
+        &nonce.nonce_b64url,
+    );
+    let (hw_status, hw_body) = h.approve_stage_raw(&inc2_id, proof).await;
+    assert_eq!(hw_status, StatusCode::OK, "{hw_body}");
+    assert_eq!(
+        hw_body["payload"]["preflight_context"]["current_rule_budget_cents"],
+        json!(15_000)
+    );
+    assert_eq!(h.amazon.state.campaign_budget_cents("camp-1"), 7_500);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_item_b_and_d_two_processes_24h_limit_and_seen_value_drift_across_restart() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("icy-home");
+    std::fs::create_dir_all(&home_dir).expect("home_dir");
+    let db_path = tmp.path().join("shared-icy.db");
+    let context_path = tmp.path().join("ads-context.json");
+    let amazon = FakeAmazonServers::start().await;
+    write_context_file(&context_path, 30, true, 40);
+
+    // 1. Item B: Omitting max_account_budget_increase_24h_cents refuses increases naming the setting
+    //    while still permitting decreases.
+    let toml_no_cap = build_ads_toml(
+        &amazon.mcp_url,
+        context_path.to_str().unwrap(),
+        86_400,
+    )
+    .replace("max_account_budget_increase_24h_cents = 500000\n", "");
+    let (addr0, _gw0, tx0, task0) = start_gateway_server(
+        &toml_no_cap,
+        &home_dir,
+        &db_path,
+        &amazon.lwa_url,
+        Duration::from_secs(5),
+    )
+    .await;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let call_mcp = |addr: SocketAddr, tool: &str, args: Value| {
+        let client = http.clone();
+        let tool_name = format!("amazon_ads_acme__{tool}");
+        async move {
+            client
+                .post(format!("http://{addr}/mcp"))
+                .header("Authorization", format!("Bearer {BOT_TOKEN}"))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": args }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    let refused_no_cap = call_mcp(
+        addr0,
+        "campaign_management-update_campaign_budget",
+        budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 110.0),
+    )
+    .await;
+    let err_msg = refused_no_cap["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        err_msg.contains("max_account_budget_increase_24h_cents"),
+        "expected setting name in denial, got: {refused_no_cap}"
+    );
+    let dec_no_cap = call_mcp(
+        addr0,
+        "campaign_management-update_campaign_budget",
+        budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 90.0),
+    )
+    .await;
+    assert!(
+        dec_no_cap.get("result").is_some(),
+        "decrease must work even when account increase cap is unset: {dec_no_cap}"
+    );
+    let _ = tx0.send(());
+    let _ = task0.await;
+
+    // Reset live budget to $100 and configure two campaigns under a $15.00 whole-account 24h cap.
+    amazon.state.set_campaign_budget_cents("camp-1", 10_000);
+    amazon.state.set_campaign_budget_cents("camp-2", 10_000);
+    let as_of = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    std::fs::write(
+        &context_path,
+        serde_json::to_string_pretty(&json!({
+            "as_of": as_of,
+            "profiles": {
+                PROFILE_ID: {
+                    "campaigns": {
+                        "camp-1": { "min_asin_days_of_supply": 30, "has_buy_box": true },
+                        "camp-2": { "min_asin_days_of_supply": 30, "has_buy_box": true }
+                    },
+                    "targets": {
+                        "tgt-1": { "lookback_14d_clicks": 40 }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. Item B (two separate Gateway instances sharing ONE SQLite icy.db file):
+    //    Account cap = 1500 cents ($15). Fire concurrent +$10 increases to BOTH processes at once ->
+    //    at most ONE succeeds across both processes combined!
+    let toml_capped = build_ads_toml(
+        &amazon.mcp_url,
+        context_path.to_str().unwrap(),
+        86_400,
+    )
+    .replace(
+        "max_account_budget_increase_24h_cents = 500000",
+        "max_account_budget_increase_24h_cents = 1500",
+    );
+    let writes_before_race = amazon.state.write_call_count();
+    amazon.state.set_write_delay(Duration::from_millis(80));
+    let (addr_p1, gw_p1, tx_p1, task_p1) = start_gateway_server(
+        &toml_capped,
+        &home_dir,
+        &db_path,
+        &amazon.lwa_url,
+        Duration::from_secs(5),
+    )
+    .await;
+    let (addr_p2, _gw_p2, tx_p2, task_p2) = start_gateway_server(
+        &toml_capped,
+        &home_dir,
+        &db_path,
+        &amazon.lwa_url,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        call_mcp(
+            addr_p1,
+            "campaign_management-update_campaign_budget",
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 110.0),
+        ),
+        call_mcp(
+            addr_p2,
+            "campaign_management-update_campaign_budget",
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-2", 110.0),
+        ),
+        call_mcp(
+            addr_p1,
+            "campaign_management-update_campaign_budget",
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-2", 110.0),
+        ),
+        call_mcp(
+            addr_p2,
+            "campaign_management-update_campaign_budget",
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 110.0),
+        ),
+    );
+    let succeeded = [&r1, &r2, &r3, &r4]
+        .iter()
+        .filter(|r| r.get("result").is_some())
+        .count();
+    assert_eq!(
+        succeeded, 1,
+        "two processes sharing one icy.db must allow at most one +$10 call under $15 account cap: {r1:?} {r2:?} {r3:?} {r4:?}"
+    );
+    assert_eq!(amazon.state.write_call_count(), writes_before_race + 1);
+    amazon.state.set_write_delay(Duration::ZERO);
+    let _ = tx_p2.send(());
+    let _ = task_p2.await;
+
+    // 3. Item D (seen values persisted in DB, survive restart, and live drift refuses budgets & bids):
+    //    Seed Alice's key, restart with higher account cap so we can stage a budget & bid increase.
+    let alice = SoftwareHardwareKey::new("alice", "cred-item-d", 0xD1);
+    alice
+        .seed_in_db(gw_p1.store(), gw_p1.ads_service().unwrap())
+        .await;
+    let _ = tx_p1.send(());
+    let _ = task_p1.await;
+
+    // Clear the baseline table or start with original higher cap via fresh DB? Better: keep the same
+    // DB and use a fresh cap-room DB for Item D restart check so baseline clamping doesn't interfere.
+    let db_d = tmp.path().join("item-d.db");
+    let toml_d = build_ads_toml(&amazon.mcp_url, context_path.to_str().unwrap(), 86_400);
+    amazon.state.set_campaign_budget_cents("camp-1", 10_000);
+    amazon.state.set_target_bid_cents("tgt-1", 100);
+    let (addr_d1, gw_d1, tx_d1, task_d1) = start_gateway_server(
+        &toml_d,
+        &home_dir,
+        &db_d,
+        &amazon.lwa_url,
+        Duration::from_secs(5),
+    )
+    .await;
+    alice
+        .seed_in_db(gw_d1.store(), gw_d1.ads_service().unwrap())
+        .await;
+
+    let stage_budget = call_mcp(
+        addr_d1,
+        "campaign_management-update_campaign_budget",
+        budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 150.0),
+    )
+    .await;
+    let budget_stage_id = stage_budget["error"]["data"]["stage_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let stage_bid = call_mcp(
+        addr_d1,
+        "campaign_management-update_target_bid",
+        bid_args(ADVERTISER_ACCOUNT_ID, "tgt-1", 1.50),
+    )
+    .await;
+    let bid_stage_id = stage_bid["error"]["data"]["stage_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Full shutdown + restart of icy-local, while live Amazon budget & bid drift!
+    let _ = tx_d1.send(());
+    let _ = task_d1.await;
+    amazon.state.set_campaign_budget_cents("camp-1", 11_000);
+    amazon.state.set_target_bid_cents("tgt-1", 115);
+
+    let (addr_d2, _gw_d2, tx_d2, task_d2) = start_gateway_server(
+        &toml_d,
+        &home_dir,
+        &db_d,
+        &amazon.lwa_url,
+        Duration::from_secs(5),
+    )
+    .await;
+    let writes_before_drift = amazon.state.write_call_count();
+
+    for sid in [&budget_stage_id, &bid_stage_id] {
+        let issued: IssuedAdsNonceResponse = http
+            .post(format!("http://{addr_d2}/v1/ads/nonces"))
+            .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .json(&json!({
+                "purpose": "stage_approve",
+                "subject": sid,
+                "approver_id": "alice",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let proof = alice.sign_webauthn(
+            &format!("http://localhost:{}", addr_d2.port()),
+            &issued.public_key.as_ref().unwrap().challenge,
+            &issued.nonce_b64url,
+        );
+        let resp = http
+            .post(format!("http://{addr_d2}/v1/ads/stages/{sid}/approve"))
+            .json(&proof)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::CONFLICT,
+            "live drift after restart must refuse approval for {sid}"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error_code"], json!("ICY_ADS_LIVE_STATE_CHANGED"));
+    }
+    assert_eq!(
+        amazon.state.write_call_count(),
+        writes_before_drift,
+        "live drift must never send anything to Amazon"
+    );
+
+    let _ = tx_d2.send(());
+    let _ = task_d2.await;
+}
+
+#[tokio::test]
+async fn e2e_item_c_and_g_outside_watch_slack_alerts_and_github_spend_copy_verify() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("icy-home");
+    std::fs::create_dir_all(&home_dir).expect("home_dir");
+    let db_path = tmp.path().join("icy.db");
+    let config_path = tmp.path().join("icy.toml");
+    let context_path = tmp.path().join("ads-context.json");
+    let amazon = FakeAmazonServers::start().await;
+    write_context_file(&context_path, 30, true, 40);
+
+    // Fake Slack server receiving real alerts via Gateway -> IcyAlertChannels.
+    let slack_msgs: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sm = Arc::clone(&slack_msgs);
+    let slack_addr = spawn_router(Router::new().route(
+        "/chat.postMessage",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let sm = Arc::clone(&sm);
+            async move {
+                sm.lock().unwrap().push(body);
+                axum::Json(json!({ "ok": true }))
+            }
+        }),
+    ))
+    .await;
+    let slack = SlackChannel::new(
+        &SlackConfig {
+            bot_token_env: "UNUSED".to_owned(),
+            app_token_env: "UNUSED".to_owned(),
+            channel_id: "C-ADS-E2E".to_owned(),
+            approver_ids: vec!["U-ALICE".to_owned()],
+        },
+        "xoxb-e2e-watch-test",
+        "xapp-e2e-watch-test",
+        &format!("http://{slack_addr}"),
+    )
+    .expect("slack channel");
+
+    // Fake private GitHub repo receiving outside spend-receipt copies (Item G).
+    const GH_TOKEN: &str = "ghp_e2e_test_copy_token_0001";
+    let gh = E2eFakeGitHub::new();
+    let gh_api = gh.serve(GH_TOKEN).await;
+
+    let toml_str = format!(
+        "{}\n[receipts]\ngithub_repo = \"owner/private-ads-receipts\"\ntoken_env = \"PATH\"\ninterval_secs = 300\n",
+        build_ads_toml(&amazon.mcp_url, context_path.to_str().unwrap(), 86_400)
+    );
+    std::fs::write(&config_path, &toml_str).unwrap();
+
+    let spend_notify = Arc::new(tokio::sync::Notify::new());
+    let (addr, gateway, shutdown_tx, server_task) = start_gateway_server_with_extras(
+        &toml_str,
+        &home_dir,
+        &db_path,
+        &amazon.lwa_url,
+        Duration::from_secs(5),
+        Some(slack),
+        true,
+        Some(Arc::clone(&spend_notify)),
+    )
+    .await;
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+
+    // 1. Item C: First read-only check saves starting picture without false findings.
+    let first: OutsideChangesReport = http
+        .post(format!("http://{addr}/v1/ads/outside-changes/check"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(first.outside_copy_configured);
+    assert_eq!(first.accounts[0].status, "first_run");
+    assert!(first.findings.is_empty());
+
+    // 2. Authorized icy automatic change ($100 -> $110) writes spend receipt + wakes notifier.
+    let auto_resp: Value = http
+        .post(format!("http://{addr}/mcp"))
+        .header("Authorization", format!("Bearer {BOT_TOKEN}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "amazon_ads_acme__campaign_management-update_campaign_budget",
+                "arguments": budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 110.0),
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(auto_resp.get("result").is_some(), "{auto_resp}");
+
+    // Authorized change is reconciled on watch check (zero false findings, zero Slack alerts).
+    let after_icy: OutsideChangesReport = http
+        .post(format!("http://{addr}/v1/ads/outside-changes/check"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_icy.accounts[0].status, "ok");
+    assert!(after_icy.findings.is_empty());
+    assert!(slack_msgs.lock().unwrap().is_empty());
+
+    // 3. Outside change directly on Amazon ($110 -> $275) is detected and alerted to Slack!
+    amazon.state.set_campaign_budget_cents("camp-1", 27_500);
+    let after_outside: OutsideChangesReport = http
+        .post(format!("http://{addr}/v1/ads/outside-changes/check"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_outside.accounts[0].status, "changes_detected");
+    assert_eq!(after_outside.findings.len(), 1);
+    assert_eq!(after_outside.findings[0].what, "campaign camp-1 budget");
+    assert_eq!(slack_msgs.lock().unwrap().len(), 1);
+
+    // Re-checking does NOT repeat the same finding or Slack alert.
+    let repeat: OutsideChangesReport = http
+        .post(format!("http://{addr}/v1/ads/outside-changes/check"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(repeat.accounts[0].status, "ok");
+    assert_eq!(slack_msgs.lock().unwrap().len(), 1);
+
+    // Live CLI `icy ads outside-changes --gateway-url` sees the finding cleanly.
+    let cli_out = run_outside_changes(&OutsideChangesArgs {
+        db: db_path.clone(),
+        config: config_path.clone(),
+        key_dir: Some(home_dir.clone()),
+        account: None,
+        profile_id: None,
+        limit: 50,
+        gateway_url: Some(format!("http://{addr}")),
+        admin_token: Some(ADMIN_TOKEN.to_owned()),
+        json: false,
+    })
+    .await
+    .expect("live outside-changes CLI");
+    assert!(cli_out.contains("camp-1"), "cli_out={cli_out}");
+
+    // 4. Item G: Second icy change ($275 -> $300), copy spend-receipt head to private GitHub,
+    //    verify redaction, verify `icy audit verify` & `verify-receipts --check-copy`, and detect
+    //    a cut-off packet!
+    let auto2: Value = http
+        .post(format!("http://{addr}/mcp"))
+        .header("Authorization", format!("Bearer {BOT_TOKEN}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "amazon_ads_acme__campaign_management-update_campaign_budget",
+                "arguments": budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 300.0),
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(auto2.get("result").is_some(), "{auto2}");
+
+    let (device_kp, _) = DeviceKeyPair::load_or_generate(&home_dir, Some("dev-ads-e2e")).unwrap();
+    let spend_kp = gateway.ads_service().unwrap().spend_receipt_key();
+    let copy = GitHubCopy::new(
+        &ReceiptsConfig {
+            github_repo: "owner/private-ads-receipts".to_owned(),
+            token_env: "UNUSED".to_owned(),
+            interval_secs: 300,
+        },
+        GH_TOKEN,
+        device_kp.public_key_hex(),
+        &gh_api,
+    )
+    .expect("github copy");
+    let mut copied = BTreeMap::new();
+    assert!(
+        copy.copy_newest_spend_receipts(gateway.store(), Some(&spend_kp.key_id()), &mut copied)
+            .await
+    );
+    let uploaded_paths = gh.paths();
+    assert_eq!(uploaded_paths.len(), 1);
+    let profile_hash = spend_receipt_profile_hash(PROFILE_ID);
+    assert!(uploaded_paths[0].starts_with(&format!(
+        "spend-receipts/{}/{profile_hash}/",
+        spend_kp.key_id()
+    )));
+    // Uploaded body must NOT contain account handle, raw profile ID, campaign ID, or amounts.
+    let body_b64 = gh.files.lock().unwrap()[&uploaded_paths[0]]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let body_text = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(body_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    for forbidden in [PROFILE_ID, "acme", "camp-1", "300", "275"] {
+        assert!(
+            !body_text.contains(forbidden),
+            "outside copy leaked '{forbidden}': {body_text}"
+        );
+    }
+
+    // Export both receipts as NDJSON and test `--check-copy` on full vs cut-off packet.
+    let rows = gateway
+        .store()
+        .export_spend_receipts(&icy_store_sqlite::ads::SpendReceiptExportFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let receipts: Vec<SignedSpendReceipt> = rows
+        .iter()
+        .map(|r| receipt_from_row(r).unwrap())
+        .collect();
+    let full_packet = tmp.path().join("full.jsonl");
+    let cut_packet = tmp.path().join("cut.jsonl");
+    std::fs::write(&full_packet, format_receipts_ndjson(&receipts).unwrap()).unwrap();
+    std::fs::write(&cut_packet, format_receipts_ndjson(&receipts[..1]).unwrap()).unwrap();
+
+    let fetched_heads = copy.spend_heads(&spend_kp.key_id()).await.unwrap();
+    let verifier = HardwareFido2Verifier;
+    let full_args = VerifyReceiptsArgs {
+        packet: full_packet,
+        pubkey_b64url: spend_kp.public_key_b64url(),
+        approver_keys: None,
+        profile_id: Some(PROFILE_ID.to_owned()),
+        expect_head: None,
+        check_copy: true,
+        config: config_path.clone(),
+    };
+    let full_rep = verify_receipts_report(&full_args, &verifier).unwrap();
+    let ok_msg = verify_receipts_with_copy_heads(
+        &full_args,
+        &full_rep,
+        &spend_kp.key_id(),
+        &fetched_heads,
+    )
+    .expect("complete packet passes --check-copy");
+    assert!(ok_msg.contains("Outside copy verified:"));
+
+    let cut_args = VerifyReceiptsArgs {
+        packet: cut_packet,
+        pubkey_b64url: spend_kp.public_key_b64url(),
+        approver_keys: None,
+        profile_id: Some(PROFILE_ID.to_owned()),
+        expect_head: None,
+        check_copy: true,
+        config: config_path.clone(),
+    };
+    let cut_rep = verify_receipts_report(&cut_args, &verifier).unwrap();
+    let cut_err = verify_receipts_with_copy_heads(
+        &cut_args,
+        &cut_rep,
+        &spend_kp.key_id(),
+        &fetched_heads,
+    )
+    .expect_err("cut-off packet must fail --check-copy");
+    assert!(matches!(cut_err, LocalError::Exit { code: 1, .. }));
+
+    // `verify_log_with_spend_copy` (`icy audit verify`) passes with the matching outside copy.
+    let audit_out = verify_log_with_spend_copy(
+        &db_path,
+        &home_dir,
+        vec![device_kp.signing_key().verifying_key()],
+        None,
+        Some(Ok(fetched_heads)),
+        false,
+    )
+    .await
+    .expect("audit verify with spend copy");
+    assert!(
+        audit_out.contains("Spend receipts outside copy") && audit_out.contains("reaches receipt 2 of 2"),
+        "expected spend receipt summary in audit output: {audit_out}"
+    );
+
+    // `icy doctor` recognizes outside copy configured.
+    let doc = run_doctor_audit(&DoctorOptions {
+        config_path: config_path.clone(),
+        db_path: db_path.clone(),
+        key_dir: home_dir.clone(),
+        home_dir: tmp.path().to_path_buf(),
+        cwd: tmp.path().to_path_buf(),
+        probe_cloud_network: false,
+    })
+    .await
+    .expect("doctor audit");
+    let copy_chk = doc
+        .checks
+        .iter()
+        .find(|c| c.name == "receipts_outside_copy")
+        .expect("receipts_outside_copy check present");
+    assert_eq!(copy_chk.status, CheckStatus::Pass);
+
+    let _ = shutdown_tx.send(());
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn e2e_item_f_and_h_two_people_timelock_slack_alert_sealed_config_restart_and_host_check() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("icy-home");
+    std::fs::create_dir_all(&home_dir).expect("home_dir");
+    let db_path = tmp.path().join("icy.db");
+    let context_path = tmp.path().join("ads-context.json");
+    let amazon = FakeAmazonServers::start().await;
+    write_context_file(&context_path, 30, true, 40);
+
+    // Fake Slack server receiving real 24h governance wait alerts via Gateway -> IcyAlertChannels!
+    let slack_msgs: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sm = Arc::clone(&slack_msgs);
+    let slack_addr = spawn_router(Router::new().route(
+        "/chat.postMessage",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let sm = Arc::clone(&sm);
+            async move {
+                sm.lock().unwrap().push(body);
+                axum::Json(json!({ "ok": true }))
+            }
+        }),
+    ))
+    .await;
+    let make_slack = || {
+        SlackChannel::new(
+            &SlackConfig {
+                bot_token_env: "UNUSED".to_owned(),
+                app_token_env: "UNUSED".to_owned(),
+                channel_id: "C-GOV-E2E".to_owned(),
+                approver_ids: vec!["U-ALICE".to_owned()],
+            },
+            "xoxb-e2e-gov-test",
+            "xapp-e2e-gov-test",
+            &format!("http://{slack_addr}"),
+        )
+        .expect("slack")
+    };
+
+    let base_toml = build_ads_toml(&amazon.mcp_url, context_path.to_str().unwrap(), 86_400);
+    let (addr1, gw1, tx1, task1) = start_gateway_server_with_extras(
+        &base_toml,
+        &home_dir,
+        &db_path,
+        &amazon.lwa_url,
+        Duration::from_secs(5),
+        Some(make_slack()),
+        false,
+        None,
+    )
+    .await;
+    let port1 = addr1.port();
+    let wrong_port = if port1 == 65535 { port1 - 1 } else { port1 + 1 };
+
+    // --- Item H: TCP Host check refuses bad Host on /ads, /v1/ads/stages, /v1/ads/changes, /v1/ads/outside-changes ---
+    for path in [
+        "/ads",
+        "/v1/ads/stages",
+        "/v1/ads/changes",
+        "/v1/ads/outside-changes",
+    ] {
+        for bad_host in [
+            format!("evil.example:{port1}"),
+            format!("localhost:{wrong_port}"),
+        ] {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: {bad_host}\r\nConnection: close\r\n\r\n");
+            let (status, raw) = raw_http_request(addr1, &req).await;
+            assert_eq!(status, 403, "expected 403 for {path} Host={bad_host}: {raw}");
+            assert!(raw.contains("ICY_ADS_FORBIDDEN_HOST"), "raw={raw}");
+        }
+        let ok_req = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost:{port1}\r\nAuthorization: Bearer {ADMIN_TOKEN}\r\nConnection: close\r\n\r\n"
+        );
+        let (status, raw) = raw_http_request(addr1, &ok_req).await;
+        assert_eq!(status, 200, "expected 200 for {path} on localhost:{port1}: {raw}");
+    }
+
+    // --- Item F (1 person enrolled -> 24h wait + real Slack alert + persists across restart) ---
+    let alice = SoftwareHardwareKey::new("alice", "cred-gov-alice", 0xF1);
+    alice
+        .seed_in_db(gw1.store(), gw1.ads_service().unwrap())
+        .await;
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+
+    // First tighten auto.cedar to delta_bps <= 1500 (1 key succeeds!).
+    let tighter_auto = icy_local::ads::control::EMBEDDED_AUTO_POLICY_SRC
+        .replace("context.delta_bps <= 2000", "context.delta_bps <= 1500");
+    let n_tight: IssuedAdsNonceResponse = http
+        .post(format!("http://{addr1}/v1/ads/nonces"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .json(&json!({
+            "purpose": "control_policy_reload",
+            "subject": "auto",
+            "approver_id": "alice",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let n_tight_bytes: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&n_tight.nonce_b64url)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let (ad_t, sig_t) = alice.sign_ctap2_digest(&icy_guard::compute_policy_reload_signing_digest(
+        PolicyTier::Auto,
+        &sha256_32(tighter_auto.as_bytes()),
+        &n_tight_bytes,
+    ));
+    let tight_resp = http
+        .post(format!("http://{addr1}/v1/ads/control/policies/reload"))
+        .json(&json!({
+            "tier": "auto",
+            "policy_src": tighter_auto,
+            "nonce_b64url": n_tight.nonce_b64url,
+            "proof": {
+                "method": "ctap2",
+                "credential_id_b64url": alice.cred_id_b64url,
+                "authenticator_data_b64url": ad_t,
+                "signature_b64url": sig_t,
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tight_resp.status(), StatusCode::OK);
+
+    // Now loosening back to delta_bps <= 2000 via single-key reload is REFUSED (403 ICY_ADS_TWO_PEOPLE_REQUIRED).
+    let looser_auto = icy_local::ads::control::EMBEDDED_AUTO_POLICY_SRC.to_owned();
+    let n_loose: IssuedAdsNonceResponse = http
+        .post(format!("http://{addr1}/v1/ads/nonces"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .json(&json!({
+            "purpose": "control_policy_reload",
+            "subject": "auto",
+            "approver_id": "alice",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let n_loose_bytes: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&n_loose.nonce_b64url)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let (ad_l, sig_l) = alice.sign_ctap2_digest(&icy_guard::compute_policy_reload_signing_digest(
+        PolicyTier::Auto,
+        &sha256_32(looser_auto.as_bytes()),
+        &n_loose_bytes,
+    ));
+    let loose_single = http
+        .post(format!("http://{addr1}/v1/ads/control/policies/reload"))
+        .json(&json!({
+            "tier": "auto",
+            "policy_src": looser_auto,
+            "nonce_b64url": n_loose.nonce_b64url,
+            "proof": {
+                "method": "ctap2",
+                "credential_id_b64url": alice.cred_id_b64url,
+                "authenticator_data_b64url": ad_l,
+                "signature_b64url": sig_l,
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loose_single.status(), StatusCode::FORBIDDEN);
+    let loose_single_body: Value = loose_single.json().await.unwrap();
+    assert_eq!(
+        loose_single_body["error_code"],
+        json!("ICY_ADS_TWO_PEOPLE_REQUIRED")
+    );
+
+    // With 1 person enrolled (Alice), proposing the policy loosening starts a 24h wait AND sends
+    // a real Slack alert through Gateway's IcyAlertChannels!
+    let policy_prop = GovernanceProposalPayload::PolicyReload {
+        tier: PolicyTier::Auto,
+        policy_src_sha256: icy_guard::sha256_hex(looser_auto.as_bytes()),
+    };
+    let (_, policy_prop_hash, _) = compute_proposal_jcs_and_hash(&policy_prop).unwrap();
+    let ch_nonce: Value = http
+        .post(format!("http://{addr1}/v1/ads/changes/nonces"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .json(&json!({
+            "purpose": "change_approve",
+            "proposal_hash_hex": policy_prop_hash,
+            "approver_id": "alice",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_prop_proof = alice.sign_webauthn(
+        &format!("http://localhost:{port1}"),
+        ch_nonce["public_key"]["challenge"].as_str().unwrap(),
+        ch_nonce["nonce_b64url"].as_str().unwrap(),
+    );
+    let proposed_resp = http
+        .post(format!("http://{addr1}/v1/ads/changes"))
+        .json(&json!({
+            "kind": "policy_reload",
+            "tier": "auto",
+            "policy_src": looser_auto,
+            "proof": alice_prop_proof,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proposed_resp.status(), StatusCode::CREATED);
+    let proposed: Value = proposed_resp.json().await.unwrap();
+    let wait_change_id = proposed["change_id"].as_str().unwrap().to_owned();
+    assert_eq!(proposed["approval_mode"], json!("timelock_24h"));
+    assert_eq!(
+        proposed["alert_status"]["delivered_channels"],
+        json!(["slack"]),
+        "24h governance wait must deliver real Slack alert via IcyAlertChannels: {proposed}"
+    );
+    assert_eq!(slack_msgs.lock().unwrap().len(), 1);
+
+    // --- Restart Gateway with a LOOSENED icy.toml (max_daily_budget_cents 50000->90000, outside_check_secs 1800->7200) ---
+    let _ = tx1.send(());
+    let _ = task1.await;
+
+    let looser_toml = base_toml
+        .replace("stage_ttl_secs = 86400", "stage_ttl_secs = 86400\noutside_check_secs = 7200")
+        .replace(
+            "max_daily_budget_cents = 50000",
+            "max_daily_budget_cents = 90000",
+        );
+    let (addr2, gw2, tx2, task2) = start_gateway_server_with_extras(
+        &looser_toml,
+        &home_dir,
+        &db_path,
+        &amazon.lwa_url,
+        Duration::from_secs(5),
+        Some(make_slack()),
+        false,
+        None,
+    )
+    .await;
+
+    // 1. The 24h wait survived restart and can be cancelled with the admin password.
+    let overview: Value = http
+        .get(format!("http://{addr2}/v1/ads/changes"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        overview["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["change_id"] == json!(wait_change_id) && c["status"] == json!("PENDING"))
+    );
+    assert_eq!(overview["config_baseline"]["health"], json!("clamped_looser"));
+    let cancel_resp = http
+        .post(format!(
+            "http://{addr2}/v1/ads/changes/{wait_change_id}/cancel"
+        ))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+    // 2. Clamped config holds max_daily_budget_cents at 50000 AND outside_check_secs at 1800!
+    let watch_rep: OutsideChangesReport = http
+        .get(format!("http://{addr2}/v1/ads/outside-changes"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        watch_rep.outside_check_secs, 1800,
+        "raised outside_check_secs must stay clamped until accepted"
+    );
+
+    // 3. Add Bob as a second person and accept the loosened icy.toml with TWO different people!
+    let bob = SoftwareHardwareKey::new("bob", "cred-gov-bob", 0xF2);
+    bob.seed_in_db(gw2.store(), gw2.ads_service().unwrap()).await;
+
+    let cand_sha = overview["config_baseline"]["candidate_snapshot_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cand_prop_hash = overview["config_baseline"]["candidate_proposal_hash_hex"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Alice proposes config_accept (Proof #1).
+    let n_a: Value = http
+        .post(format!("http://{addr2}/v1/ads/changes/nonces"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .json(&json!({
+            "purpose": "change_approve",
+            "proposal_hash_hex": cand_prop_hash,
+            "approver_id": "alice",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let proof_a = alice.sign_webauthn(
+        &format!("http://localhost:{}", addr2.port()),
+        n_a["public_key"]["challenge"].as_str().unwrap(),
+        n_a["nonce_b64url"].as_str().unwrap(),
+    );
+    let cfg_prop: Value = http
+        .post(format!("http://{addr2}/v1/ads/changes"))
+        .json(&json!({
+            "kind": "config_accept",
+            "config_snapshot_sha256": cand_sha,
+            "proof": proof_a,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cfg_change_id = cfg_prop["change_id"].as_str().unwrap().to_owned();
+    assert_eq!(cfg_prop["approval_mode"], json!("two_people"));
+
+    // Bob confirms config_accept (Proof #2) -> config becomes active immediately!
+    let n_b: Value = http
+        .post(format!("http://{addr2}/v1/ads/changes/nonces"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .json(&json!({
+            "purpose": "change_approve",
+            "proposal_hash_hex": cand_prop_hash,
+            "approver_id": "bob",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let proof_b = bob.sign_webauthn(
+        &format!("http://localhost:{}", addr2.port()),
+        n_b["public_key"]["challenge"].as_str().unwrap(),
+        n_b["nonce_b64url"].as_str().unwrap(),
+    );
+    let confirm_resp = http
+        .post(format!(
+            "http://{addr2}/v1/ads/changes/{cfg_change_id}/confirm"
+        ))
+        .json(&json!({ "proof": proof_b }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirm_resp.status(), StatusCode::OK);
+
+    // Now outside_check_secs == 7200 and max_daily_budget_cents == 90000 are active!
+    let watch_after: OutsideChangesReport = http
+        .get(format!("http://{addr2}/v1/ads/outside-changes"))
+        .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(watch_after.outside_check_secs, 7200);
+    assert_eq!(
+        gw2.ads_service().unwrap().effective_config().accounts["acme"].max_daily_budget_cents,
+        90_000
+    );
+
+    let _ = tx2.send(());
+    let _ = task2.await;
 }

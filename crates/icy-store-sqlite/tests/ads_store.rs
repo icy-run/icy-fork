@@ -23,6 +23,8 @@ use icy_store_sqlite::ads::{
     MutationLedgerEntry, NonceConsumeOutcome, SpendReceiptExportFilter, StageClaimOutcome,
     StageListFilter, StageTransitionOutcome, decode_spend_receipt_row,
 };
+use icy_store_sqlite::ads_changes::ConfigBaselineRow;
+use icy_store_sqlite::ads_watch::{WatchPictureRow, WatchRunRow, WatchRunStatus};
 use icy_store_sqlite::{SqliteStore, StoreError};
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -2230,8 +2232,9 @@ async fn upgrade_from_0014_preserves_existing_data_and_enables_ads_store() {
     assert_eq!(mode, "wal");
     assert!(ok);
 
-    // All 9 tables and 7 triggers from 0015 must exist.
+    // All 16 tables and 17 triggers across migrations 0015, 0016, and 0017 must exist.
     let expected_tables = [
+        // 0015_amazon_ads_guard.sql
         "ads_issued_nonces",
         "fido2_credentials",
         "mutation_attempts",
@@ -2241,6 +2244,15 @@ async fn upgrade_from_0014_preserves_existing_data_and_enables_ads_store() {
         "stage_outbox",
         "totp_failures",
         "totp_used_windows",
+        // 0016_ads_two_people.sql
+        "ads_governance_changes",
+        "ads_change_nonces",
+        "ads_pending_key_candidates",
+        "ads_config_baseline",
+        // 0017_amazon_ads_watch.sql
+        "ads_watch_pictures",
+        "ads_watch_runs",
+        "ads_outside_changes",
     ];
     for table in expected_tables {
         let present: i64 = sqlx::query_scalar(
@@ -2254,6 +2266,7 @@ async fn upgrade_from_0014_preserves_existing_data_and_enables_ads_store() {
     }
 
     let expected_triggers = [
+        // 0015
         "trg_ads_issued_nonces_use_once",
         "trg_fido2_credentials_immutable_key",
         "trg_fido2_credentials_monotonic_count",
@@ -2261,6 +2274,18 @@ async fn upgrade_from_0014_preserves_existing_data_and_enables_ads_store() {
         "trg_fido2_credentials_no_unrevoke",
         "trg_spend_receipts_no_delete",
         "trg_spend_receipts_no_update",
+        // 0016
+        "trg_ads_governance_changes_immutable",
+        "trg_ads_governance_changes_terminal",
+        "trg_ads_governance_changes_no_delete",
+        "trg_ads_change_nonces_use_once",
+        // 0017
+        "trg_ads_watch_pictures_no_delete",
+        "trg_ads_watch_pictures_monotonic_watermark",
+        "trg_ads_watch_runs_no_update",
+        "trg_ads_watch_runs_no_delete",
+        "trg_ads_outside_changes_immutable",
+        "trg_ads_outside_changes_no_delete",
     ];
     for trigger in expected_triggers {
         let present: i64 = sqlx::query_scalar(
@@ -2319,9 +2344,59 @@ async fn upgrade_from_0014_preserves_existing_data_and_enables_ads_store() {
         )
         .await
         .expect("finalize on upgraded db");
+
+    // Exercise 0016 (ads_config_baseline) and 0017 (ads_watch_pictures + ads_watch_runs) on the upgraded DB.
+    let baseline = ConfigBaselineRow {
+        config_snapshot_jcs: r#"{"stage_ttl_secs":86400}"#.to_owned(),
+        config_snapshot_sha256: sha256_hex(br#"{"stage_ttl_secs":86400}"#),
+        attestation_ca_sha256: None,
+        accepted_at_utc: fmt_ts(t0 + Duration::seconds(3)),
+        accepted_by: "first_setup".to_owned(),
+        change_id: None,
+        seal: "ab".repeat(32),
+    };
+    assert!(
+        upgraded
+            .upsert_ads_config_baseline_if_no_active_keys(&baseline)
+            .await
+            .expect("upsert 0016 config baseline on upgraded db")
+    );
+
+    let pic_json = r#"{"campaigns":{}}"#.to_owned();
+    let pic_sha = sha256_hex(pic_json.as_bytes());
+    let picture = WatchPictureRow {
+        account_handle: "acme".to_owned(),
+        profile_id: "prof-up".to_owned(),
+        picture_id: "pic-upgraded-1".to_owned(),
+        captured_at_utc: fmt_ts(t0 + Duration::seconds(4)),
+        watermark_receipt_seq: 1,
+        picture_sha256: pic_sha.clone(),
+        picture_json: pic_json,
+        seal: "cd".repeat(32),
+    };
+    let watch_run = WatchRunRow {
+        seq: 0,
+        run_id: "run-upgraded-1".to_owned(),
+        account_handle: "acme".to_owned(),
+        profile_id: "prof-up".to_owned(),
+        status: WatchRunStatus::FirstRun,
+        started_at_utc: fmt_ts(t0 + Duration::seconds(4)),
+        finished_at_utc: fmt_ts(t0 + Duration::seconds(4)),
+        detail: "first run baseline captured after 0014->0017 upgrade".to_owned(),
+        last_full_check_at_utc: Some(fmt_ts(t0 + Duration::seconds(4))),
+        picture_id: Some("pic-upgraded-1".to_owned()),
+        picture_sha256: Some(pic_sha),
+        findings_count: 0,
+        seal: "ef".repeat(32),
+    };
+    upgraded
+        .record_watch_full_check(&picture, &watch_run, &[])
+        .await
+        .expect("record 0017 watch picture and run on upgraded db");
+
     upgraded.close().await;
 
-    // Second open must be idempotent and retain all upgraded rows.
+    // Second open must be idempotent and retain all upgraded rows across 0015, 0016, and 0017.
     let reopened = SqliteStore::open(&db_path).await.expect("reopen upgraded");
     // Upgraded DB must pass icy's own shape check and receipt signing cleanly.
     let signer = ReceiptSigner::new(SigningKey::from_bytes(&[9; 32]));
@@ -2329,14 +2404,14 @@ async fn upgrade_from_0014_preserves_existing_data_and_enables_ads_store() {
     let signed = reopened
         .with_receipts(signer, false)
         .await
-        .expect("upgraded 0014->0015 db must pass shape.rs check");
+        .expect("upgraded 0014->0017 db must pass shape.rs check");
     let report = signed
         .check_receipts(vec![vk], Vec::new(), &[])
         .await
         .expect("check receipts on upgraded db");
     assert!(
         report.problems.listed.is_empty(),
-        "unexpected receipt/shape problems after 0014->0015 upgrade: {:?}",
+        "unexpected receipt/shape problems after 0014->0017 upgrade: {:?}",
         report.problems.listed
     );
     assert_eq!(
@@ -2354,6 +2429,33 @@ async fn upgrade_from_0014_preserves_existing_data_and_enables_ads_store() {
             .unwrap()
             .receipt_id,
         "rcpt-upgraded"
+    );
+    assert_eq!(
+        signed
+            .get_ads_config_baseline()
+            .await
+            .unwrap()
+            .expect("0016 baseline persisted")
+            .accepted_by,
+        "first_setup"
+    );
+    assert_eq!(
+        signed
+            .get_watch_picture("acme")
+            .await
+            .unwrap()
+            .expect("0017 picture persisted")
+            .picture_id,
+        "pic-upgraded-1"
+    );
+    assert_eq!(
+        signed
+            .get_latest_watch_run("acme")
+            .await
+            .unwrap()
+            .expect("0017 watch run persisted")
+            .status,
+        WatchRunStatus::FirstRun
     );
     signed.close().await;
 }
