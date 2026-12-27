@@ -4,13 +4,20 @@
 
 use std::collections::BTreeMap;
 
+#[path = "ads_limits.rs"]
+pub mod limits;
+
+pub use limits::{
+    AttemptLimitRejection, AttemptRateLimits, AutoAttemptRecordOutcome, TransactionalLedgerSnapshot,
+};
+
 use chrono::{DateTime, Duration, Utc};
 use icy_guard::{
     AdsEntityType, ApprovalRecord, AttemptStatus, Fido2CredentialRecord, IssuedNonceRecord,
     MutationAttemptRow, NoncePurpose, PolicyTier, ReceiptSignature, RuntimeFreezeState,
     SignedSpendReceipt, SpendReceiptPayload, SpendReceiptRow, StageOutboxRow, StageStatus,
     TOTP_LOCKOUT_THRESHOLD, TOTP_LOCKOUT_WINDOW_SECS, UpstreamWriteOutcome, canonical_jcs_bytes,
-    compute_approval_challenge_sha256, sha256_hex,
+    compute_stage_challenge_sha256, sha256_hex,
 };
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
@@ -20,10 +27,6 @@ use crate::{SqliteStore, StoreError};
 
 /// Maximum retries on transient `SQLITE_BUSY` before starting a `BEGIN IMMEDIATE` transaction.
 const BEGIN_IMMEDIATE_MAX_RETRIES: u32 = 25;
-
-/// Loose margin subtracted from exact RFC 3339 cutoffs in SQLite `julianday()` pre-filters so
-/// floating-point rounding never drops a boundary row before exact Rust timestamp filtering.
-const SQL_CUTOFF_PREFILTER_MARGIN_MINS: i64 = 5;
 
 /// Optional filters for [`SqliteStore::list_stage_outbox`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -64,6 +67,9 @@ pub enum StageClaimOutcome {
     PolicyBundleChanged,
     /// Row was already claimed or resolved by another caller.
     AlreadyResolved(StageStatus),
+    /// A whole-account, per-entity, or policy 24-hour limit was exceeded inside `BEGIN IMMEDIATE`;
+    /// the stage row stays `PENDING`.
+    LimitExceeded(AttemptLimitRejection),
 }
 
 /// Outcome of atomically consuming a single-use server nonce from `ads_issued_nonces`.
@@ -94,6 +100,8 @@ pub struct MutationLedgerEntry {
     pub tool_name: String,
     /// Signed basis-point delta (`1500` = +15.00%).
     pub delta_bps: i64,
+    /// Signed monetary change in cents (`> 0` for increases, `< 0` for decreases, `0` for no-op).
+    pub delta_cents: i64,
     /// UTC RFC 3339 execution timestamp.
     pub executed_at_utc: String,
     /// Optional associated `mutation_attempts.attempt_id`.
@@ -187,6 +195,18 @@ fn decode_stage_row(row: &SqliteRow) -> Result<StageOutboxRow, StoreError> {
         parse_rfc3339_utc(ts)?;
     }
 
+    let staged_current_amount_cents: i64 = row.try_get("staged_current_amount_cents")?;
+    let staged_highest_bid_cents: Option<i64> = row.try_get("staged_highest_bid_cents")?;
+    let staged_rule_budget_cents: Option<i64> = row.try_get("staged_rule_budget_cents")?;
+    if staged_current_amount_cents <= 0
+        || staged_highest_bid_cents.is_some_and(|v| v <= 0)
+        || staged_rule_budget_cents.is_some_and(|v| v <= 0)
+    {
+        return Err(StoreError::CorruptData(
+            "stage_outbox persisted staged amount must be strictly positive".to_owned(),
+        ));
+    }
+
     Ok(StageOutboxRow {
         stage_id: row.try_get("stage_id")?,
         principal_id: row.try_get("principal_id")?,
@@ -202,6 +222,10 @@ fn decode_stage_row(row: &SqliteRow) -> Result<StageOutboxRow, StoreError> {
         schema_sha256: row.try_get("schema_sha256")?,
         matched_policy_ids_json: row.try_get("matched_policy_ids_json")?,
         challenge_sha256: row.try_get("challenge_sha256")?,
+        staged_current_amount_cents,
+        staged_highest_bid_cents,
+        staged_rule_budget_cents,
+        staged_bid_settings_json: row.try_get("staged_bid_settings_json")?,
         status,
         created_at_utc,
         expires_at_utc,
@@ -250,6 +274,7 @@ fn decode_attempt_row(row: &SqliteRow) -> Result<MutationAttemptRow, StoreError>
         entity_type,
         entity_id: row.try_get("entity_id")?,
         delta_bps: row.try_get("delta_bps")?,
+        delta_cents: row.try_get("delta_cents")?,
         canonical_args_json: row.try_get("canonical_args_json")?,
         canonical_args_sha256: row.try_get("canonical_args_sha256")?,
         policy_bundle_sha256: row.try_get("policy_bundle_sha256")?,
@@ -406,6 +431,14 @@ fn validate_new_attempt(attempt: &MutationAttemptRow, is_stage: bool) -> Result<
     require_non_empty("started_at_utc", &attempt.started_at_utc)?;
 
     parse_rfc3339_utc(&attempt.started_at_utc)?;
+    if (attempt.delta_bps > 0) != (attempt.delta_cents > 0)
+        || (attempt.delta_bps < 0) != (attempt.delta_cents < 0)
+    {
+        return Err(StoreError::InvalidInput(format!(
+            "mutation attempt delta_bps ({}) and delta_cents ({}) disagree on direction",
+            attempt.delta_bps, attempt.delta_cents
+        )));
+    }
     if attempt.status != AttemptStatus::InFlight {
         return Err(StoreError::InvalidInput(
             "new mutation attempt must start in IN_FLIGHT status".to_owned(),
@@ -459,17 +492,17 @@ async fn insert_attempt_in_tx(
         "INSERT INTO mutation_attempts ( \
              attempt_id, stage_id, tier, decision, principal_id, agent_group, \
              pinned_profile_id, sealed_handle_id, mcp_server, tool_name, header_profile_id, \
-             entity_type, entity_id, delta_bps, canonical_args_json, canonical_args_sha256, \
-             policy_bundle_sha256, schema_sha256, matched_policy_ids_json, \
-             preflight_context_json, approval_json, status, started_at_utc, \
-             finished_at_utc, receipt_id \
+             entity_type, entity_id, delta_bps, delta_cents, canonical_args_json, \
+             canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
+             matched_policy_ids_json, preflight_context_json, approval_json, status, \
+             started_at_utc, finished_at_utc, receipt_id \
          ) VALUES ( \
              ?1, ?2, ?3, ?4, ?5, ?6, \
              ?7, ?8, ?9, ?10, ?11, \
              ?12, ?13, ?14, ?15, ?16, \
              ?17, ?18, ?19, \
              ?20, ?21, ?22, ?23, \
-             ?24, ?25 \
+             ?24, ?25, ?26 \
          )",
     )
     .bind(&attempt.attempt_id)
@@ -486,6 +519,7 @@ async fn insert_attempt_in_tx(
     .bind(attempt.entity_type.as_str())
     .bind(&attempt.entity_id)
     .bind(attempt.delta_bps)
+    .bind(attempt.delta_cents)
     .bind(&attempt.canonical_args_json)
     .bind(&attempt.canonical_args_sha256)
     .bind(&attempt.policy_bundle_sha256)
@@ -781,14 +815,27 @@ impl SqliteStore {
             ));
         }
 
-        let expected_challenge = compute_approval_challenge_sha256(
+        if row.staged_current_amount_cents <= 0
+            || row.staged_highest_bid_cents.is_some_and(|v| v <= 0)
+            || row.staged_rule_budget_cents.is_some_and(|v| v <= 0)
+        {
+            return Err(StoreError::InvalidInput(
+                "stage_outbox staged amounts must be strictly positive".to_owned(),
+            ));
+        }
+        if let Some(bs_json) = row.staged_bid_settings_json.as_deref() {
+            let _: icy_guard::CampaignBidSettings = serde_json::from_str(bs_json)?;
+        }
+
+        let expected_challenge = compute_stage_challenge_sha256(
             &row.stage_id,
             &row.canonical_args_sha256,
             &row.policy_bundle_sha256,
+            &row.seen_values(),
         );
         if row.challenge_sha256 != expected_challenge {
             return Err(StoreError::InvalidInput(
-                "stage_outbox challenge_sha256 does not match (stage_id, canonical_args_sha256, policy_bundle_sha256)"
+                "stage_outbox challenge_sha256 does not match (stage_id, canonical_args_sha256, policy_bundle_sha256, seen_values)"
                     .to_owned(),
             ));
         }
@@ -802,14 +849,18 @@ impl SqliteStore {
                  stage_id, principal_id, agent_group, pinned_profile_id, sealed_handle_id, \
                  mcp_server, tool_name, header_profile_id, canonical_args_json, \
                  canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
-                 matched_policy_ids_json, challenge_sha256, status, \
+                 matched_policy_ids_json, challenge_sha256, \
+                 staged_current_amount_cents, staged_highest_bid_cents, \
+                 staged_rule_budget_cents, staged_bid_settings_json, status, \
                  created_at_utc, expires_at_utc, resolved_at_utc, resolution_reason \
              ) VALUES ( \
                  ?1, ?2, ?3, ?4, ?5, \
                  ?6, ?7, ?8, ?9, \
                  ?10, ?11, ?12, \
-                 ?13, ?14, ?15, \
-                 ?16, ?17, ?18, ?19 \
+                 ?13, ?14, \
+                 ?15, ?16, \
+                 ?17, ?18, ?19, \
+                 ?20, ?21, ?22, ?23 \
              )",
         )
         .bind(&row.stage_id)
@@ -826,6 +877,10 @@ impl SqliteStore {
         .bind(&row.schema_sha256)
         .bind(&row.matched_policy_ids_json)
         .bind(&row.challenge_sha256)
+        .bind(row.staged_current_amount_cents)
+        .bind(row.staged_highest_bid_cents)
+        .bind(row.staged_rule_budget_cents)
+        .bind(&row.staged_bid_settings_json)
         .bind(row.status.as_str())
         .bind(&row.created_at_utc)
         .bind(&row.expires_at_utc)
@@ -847,7 +902,9 @@ impl SqliteStore {
             "SELECT stage_id, principal_id, agent_group, pinned_profile_id, sealed_handle_id, \
                     mcp_server, tool_name, header_profile_id, canonical_args_json, \
                     canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
-                    matched_policy_ids_json, challenge_sha256, status, \
+                    matched_policy_ids_json, challenge_sha256, \
+                    staged_current_amount_cents, staged_highest_bid_cents, \
+                    staged_rule_budget_cents, staged_bid_settings_json, status, \
                     created_at_utc, expires_at_utc, resolved_at_utc, resolution_reason \
              FROM stage_outbox WHERE stage_id = ?1",
         )
@@ -869,7 +926,9 @@ impl SqliteStore {
             "SELECT stage_id, principal_id, agent_group, pinned_profile_id, sealed_handle_id, \
                     mcp_server, tool_name, header_profile_id, canonical_args_json, \
                     canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
-                    matched_policy_ids_json, challenge_sha256, status, \
+                    matched_policy_ids_json, challenge_sha256, \
+                    staged_current_amount_cents, staged_highest_bid_cents, \
+                    staged_rule_budget_cents, staged_bid_settings_json, status, \
                     created_at_utc, expires_at_utc, resolved_at_utc, resolution_reason \
              FROM stage_outbox WHERE stage_id = ?1 AND principal_id = ?2",
         )
@@ -897,7 +956,9 @@ impl SqliteStore {
             "SELECT stage_id, principal_id, agent_group, pinned_profile_id, sealed_handle_id, \
                     mcp_server, tool_name, header_profile_id, canonical_args_json, \
                     canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
-                    matched_policy_ids_json, challenge_sha256, status, \
+                    matched_policy_ids_json, challenge_sha256, \
+                    staged_current_amount_cents, staged_highest_bid_cents, \
+                    staged_rule_budget_cents, staged_bid_settings_json, status, \
                     created_at_utc, expires_at_utc, resolved_at_utc, resolution_reason \
              FROM stage_outbox \
              WHERE (?1 IS NULL OR status = ?1) \
@@ -1016,14 +1077,50 @@ impl SqliteStore {
     /// Atomically claims a `PENDING` `stage_outbox` row (`PENDING -> APPROVED`) and inserts its
     /// `IN_FLIGHT` `mutation_attempts` row in one `BEGIN IMMEDIATE` transaction.
     ///
-    /// Enforces `status == PENDING`, `expires_at > now`, intact `challenge_sha256`, and matching
-    /// `policy_bundle_sha256` and `schema_sha256`. Under concurrent claims of the same row, at
-    /// most one caller receives [`StageClaimOutcome::Claimed`].
+    /// Enforces `status == PENDING`, `expires_at > now`, intact `challenge_sha256` (including
+    /// staged seen values), and matching `policy_bundle_sha256` and `schema_sha256`. Under
+    /// concurrent claims of the same row, at most one caller receives [`StageClaimOutcome::Claimed`].
+    ///
+    /// Production callers should prefer [`Self::claim_stage_and_record_attempt_checked`] so
+    /// whole-account and per-entity 24-hour limits are enforced atomically in the same transaction.
     pub async fn claim_stage_and_record_attempt(
         &self,
         attempt: &MutationAttemptRow,
         now: DateTime<Utc>,
     ) -> Result<StageClaimOutcome, StoreError> {
+        self.claim_stage_and_record_attempt_inner(attempt, None, now, |_| Ok(()))
+            .await
+    }
+
+    /// Atomically enforces whole-account, per-campaign, per-target, and optional Cedar policy
+    /// 24-hour limits (counting `EXECUTED`, `UNKNOWN`, and `IN_FLIGHT` attempts) AND claims a
+    /// `PENDING` `stage_outbox` row (`PENDING -> APPROVED`) + records its `IN_FLIGHT` attempt
+    /// inside ONE `BEGIN IMMEDIATE` transaction so a second process sharing the SQLite file cannot
+    /// slip past any 24-hour limit.
+    pub async fn claim_stage_and_record_attempt_checked<F>(
+        &self,
+        attempt: &MutationAttemptRow,
+        limits: &AttemptRateLimits,
+        now: DateTime<Utc>,
+        check_policy: F,
+    ) -> Result<StageClaimOutcome, StoreError>
+    where
+        F: FnOnce(&TransactionalLedgerSnapshot) -> Result<(), AttemptLimitRejection>,
+    {
+        self.claim_stage_and_record_attempt_inner(attempt, Some(limits), now, check_policy)
+            .await
+    }
+
+    async fn claim_stage_and_record_attempt_inner<F>(
+        &self,
+        attempt: &MutationAttemptRow,
+        limits: Option<&AttemptRateLimits>,
+        now: DateTime<Utc>,
+        check_policy: F,
+    ) -> Result<StageClaimOutcome, StoreError>
+    where
+        F: FnOnce(&TransactionalLedgerSnapshot) -> Result<(), AttemptLimitRejection>,
+    {
         validate_new_attempt(attempt, true)?;
         let stage_id = attempt
             .stage_id
@@ -1036,7 +1133,9 @@ impl SqliteStore {
             "SELECT stage_id, principal_id, agent_group, pinned_profile_id, sealed_handle_id, \
                     mcp_server, tool_name, header_profile_id, canonical_args_json, \
                     canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
-                    matched_policy_ids_json, challenge_sha256, status, \
+                    matched_policy_ids_json, challenge_sha256, \
+                    staged_current_amount_cents, staged_highest_bid_cents, \
+                    staged_rule_budget_cents, staged_bid_settings_json, status, \
                     created_at_utc, expires_at_utc, resolved_at_utc, resolution_reason \
              FROM stage_outbox WHERE stage_id = ?1",
         )
@@ -1054,10 +1153,11 @@ impl SqliteStore {
             return Ok(StageClaimOutcome::AlreadyResolved(stage_row.status));
         }
 
-        let expected_challenge = compute_approval_challenge_sha256(
+        let expected_challenge = compute_stage_challenge_sha256(
             &stage_row.stage_id,
             &stage_row.canonical_args_sha256,
             &stage_row.policy_bundle_sha256,
+            &stage_row.seen_values(),
         );
         if stage_row.challenge_sha256 != expected_challenge {
             return Err(StoreError::CorruptData(format!(
@@ -1102,6 +1202,19 @@ impl SqliteStore {
             return Ok(StageClaimOutcome::Expired);
         }
 
+        if let Some(rate_limits) = limits {
+            let snapshot = limits::query_snapshot_for_attempt_in_tx(&mut tx, attempt, now).await?;
+            if let Err(rej) = limits::enforce_attempt_limits_in_tx(attempt, &snapshot, rate_limits)
+            {
+                tx.commit().await?;
+                return Ok(StageClaimOutcome::LimitExceeded(rej));
+            }
+            if let Err(rej) = check_policy(&snapshot) {
+                tx.commit().await?;
+                return Ok(StageClaimOutcome::LimitExceeded(rej));
+            }
+        }
+
         let changed = sqlx::query(
             "UPDATE stage_outbox \
              SET status = 'APPROVED' \
@@ -1135,6 +1248,9 @@ impl SqliteStore {
 
     /// Commits an `IN_FLIGHT` `mutation_attempts` row for an automatic (`AUTO_ALLOWED`) mutation
     /// before sending the call to Amazon.
+    ///
+    /// Production callers should prefer [`Self::record_auto_mutation_attempt_checked`] so
+    /// whole-account and per-entity 24-hour limits are enforced atomically in the same transaction.
     pub async fn record_auto_mutation_attempt(
         &self,
         attempt: &MutationAttemptRow,
@@ -1146,6 +1262,36 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Atomically enforces whole-account, per-campaign, per-target, and optional Cedar policy
+    /// 24-hour limits (counting `EXECUTED`, `UNKNOWN`, and `IN_FLIGHT` attempts) AND inserts an
+    /// `IN_FLIGHT` `mutation_attempts` row for an automatic mutation inside ONE `BEGIN IMMEDIATE`
+    /// transaction.
+    pub async fn record_auto_mutation_attempt_checked<F>(
+        &self,
+        attempt: &MutationAttemptRow,
+        limits: &AttemptRateLimits,
+        now: DateTime<Utc>,
+        check_policy: F,
+    ) -> Result<AutoAttemptRecordOutcome, StoreError>
+    where
+        F: FnOnce(&TransactionalLedgerSnapshot) -> Result<(), AttemptLimitRejection>,
+    {
+        validate_new_attempt(attempt, false)?;
+        let mut tx = self.begin_immediate().await?;
+        let snapshot = limits::query_snapshot_for_attempt_in_tx(&mut tx, attempt, now).await?;
+        if let Err(rej) = limits::enforce_attempt_limits_in_tx(attempt, &snapshot, limits) {
+            tx.commit().await?;
+            return Ok(AutoAttemptRecordOutcome::LimitExceeded(rej));
+        }
+        if let Err(rej) = check_policy(&snapshot) {
+            tx.commit().await?;
+            return Ok(AutoAttemptRecordOutcome::LimitExceeded(rej));
+        }
+        insert_attempt_in_tx(&mut tx, attempt).await?;
+        tx.commit().await?;
+        Ok(AutoAttemptRecordOutcome::Recorded(snapshot))
+    }
+
     /// Loads a `mutation_attempts` row by `attempt_id`.
     pub async fn get_mutation_attempt(
         &self,
@@ -1155,10 +1301,10 @@ impl SqliteStore {
         let row = sqlx::query(
             "SELECT attempt_id, stage_id, tier, decision, principal_id, agent_group, \
                     pinned_profile_id, sealed_handle_id, mcp_server, tool_name, header_profile_id, \
-                    entity_type, entity_id, delta_bps, canonical_args_json, canonical_args_sha256, \
-                    policy_bundle_sha256, schema_sha256, matched_policy_ids_json, \
-                    preflight_context_json, approval_json, status, started_at_utc, \
-                    finished_at_utc, receipt_id \
+                    entity_type, entity_id, delta_bps, delta_cents, canonical_args_json, \
+                    canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
+                    matched_policy_ids_json, preflight_context_json, approval_json, status, \
+                    started_at_utc, finished_at_utc, receipt_id \
              FROM mutation_attempts WHERE attempt_id = ?1",
         )
         .bind(attempt_id)
@@ -1176,10 +1322,10 @@ impl SqliteStore {
         let row = sqlx::query(
             "SELECT attempt_id, stage_id, tier, decision, principal_id, agent_group, \
                     pinned_profile_id, sealed_handle_id, mcp_server, tool_name, header_profile_id, \
-                    entity_type, entity_id, delta_bps, canonical_args_json, canonical_args_sha256, \
-                    policy_bundle_sha256, schema_sha256, matched_policy_ids_json, \
-                    preflight_context_json, approval_json, status, started_at_utc, \
-                    finished_at_utc, receipt_id \
+                    entity_type, entity_id, delta_bps, delta_cents, canonical_args_json, \
+                    canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
+                    matched_policy_ids_json, preflight_context_json, approval_json, status, \
+                    started_at_utc, finished_at_utc, receipt_id \
              FROM mutation_attempts WHERE stage_id = ?1",
         )
         .bind(stage_id)
@@ -1204,10 +1350,10 @@ impl SqliteStore {
         let Some(raw) = sqlx::query(
             "SELECT attempt_id, stage_id, tier, decision, principal_id, agent_group, \
                     pinned_profile_id, sealed_handle_id, mcp_server, tool_name, header_profile_id, \
-                    entity_type, entity_id, delta_bps, canonical_args_json, canonical_args_sha256, \
-                    policy_bundle_sha256, schema_sha256, matched_policy_ids_json, \
-                    preflight_context_json, approval_json, status, started_at_utc, \
-                    finished_at_utc, receipt_id \
+                    entity_type, entity_id, delta_bps, delta_cents, canonical_args_json, \
+                    canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
+                    matched_policy_ids_json, preflight_context_json, approval_json, status, \
+                    started_at_utc, finished_at_utc, receipt_id \
              FROM mutation_attempts WHERE attempt_id = ?1",
         )
         .bind(attempt_id)
@@ -1313,10 +1459,10 @@ impl SqliteStore {
         let Some(raw) = sqlx::query(
             "SELECT attempt_id, stage_id, tier, decision, principal_id, agent_group, \
                     pinned_profile_id, sealed_handle_id, mcp_server, tool_name, header_profile_id, \
-                    entity_type, entity_id, delta_bps, canonical_args_json, canonical_args_sha256, \
-                    policy_bundle_sha256, schema_sha256, matched_policy_ids_json, \
-                    preflight_context_json, approval_json, status, started_at_utc, \
-                    finished_at_utc, receipt_id \
+                    entity_type, entity_id, delta_bps, delta_cents, canonical_args_json, \
+                    canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
+                    matched_policy_ids_json, preflight_context_json, approval_json, status, \
+                    started_at_utc, finished_at_utc, receipt_id \
              FROM mutation_attempts WHERE attempt_id = ?1",
         )
         .bind(attempt_id)
@@ -1381,14 +1527,15 @@ impl SqliteStore {
             sqlx::query(
                 "INSERT INTO mutation_ledger_24h ( \
                      profile_id, entity_type, entity_id, tool_name, \
-                     delta_bps, executed_at_utc, attempt_id \
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     delta_bps, delta_cents, executed_at_utc, attempt_id \
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .bind(&attempt.pinned_profile_id)
             .bind(attempt.entity_type.as_str())
             .bind(&attempt.entity_id)
             .bind(&attempt.tool_name)
             .bind(attempt.delta_bps)
+            .bind(attempt.delta_cents)
             .bind(executed_at_utc)
             .bind(&attempt.attempt_id)
             .execute(&mut *tx)
@@ -1460,10 +1607,10 @@ impl SqliteStore {
         let rows = sqlx::query(
             "SELECT attempt_id, stage_id, tier, decision, principal_id, agent_group, \
                     pinned_profile_id, sealed_handle_id, mcp_server, tool_name, header_profile_id, \
-                    entity_type, entity_id, delta_bps, canonical_args_json, canonical_args_sha256, \
-                    policy_bundle_sha256, schema_sha256, matched_policy_ids_json, \
-                    preflight_context_json, approval_json, status, started_at_utc, \
-                    finished_at_utc, receipt_id \
+                    entity_type, entity_id, delta_bps, delta_cents, canonical_args_json, \
+                    canonical_args_sha256, policy_bundle_sha256, schema_sha256, \
+                    matched_policy_ids_json, preflight_context_json, approval_json, status, \
+                    started_at_utc, finished_at_utc, receipt_id \
              FROM mutation_attempts \
              WHERE status = 'IN_FLIGHT' \
              ORDER BY started_at_utc ASC, attempt_id ASC",
@@ -1480,7 +1627,9 @@ impl SqliteStore {
             "SELECT s.stage_id, s.principal_id, s.agent_group, s.pinned_profile_id, \
                     s.sealed_handle_id, s.mcp_server, s.tool_name, s.header_profile_id, \
                     s.canonical_args_json, s.canonical_args_sha256, s.policy_bundle_sha256, \
-                    s.schema_sha256, s.matched_policy_ids_json, s.challenge_sha256, s.status, \
+                    s.schema_sha256, s.matched_policy_ids_json, s.challenge_sha256, \
+                    s.staged_current_amount_cents, s.staged_highest_bid_cents, \
+                    s.staged_rule_budget_cents, s.staged_bid_settings_json, s.status, \
                     s.created_at_utc, s.expires_at_utc, s.resolved_at_utc, s.resolution_reason \
              FROM stage_outbox s \
              LEFT JOIN mutation_attempts a ON a.stage_id = s.stage_id \
@@ -1555,14 +1704,15 @@ impl SqliteStore {
         let res = sqlx::query(
             "INSERT INTO mutation_ledger_24h ( \
                  profile_id, entity_type, entity_id, tool_name, \
-                 delta_bps, executed_at_utc, attempt_id \
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 delta_bps, delta_cents, executed_at_utc, attempt_id \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(&entry.profile_id)
         .bind(entry.entity_type.as_str())
         .bind(&entry.entity_id)
         .bind(&entry.tool_name)
         .bind(entry.delta_bps)
+        .bind(entry.delta_cents)
         .bind(&entry.executed_at_utc)
         .bind(&entry.attempt_id)
         .execute(&mut *tx)
@@ -1572,7 +1722,8 @@ impl SqliteStore {
     }
 
     /// Computes the exact sum of positive `delta_bps` recorded for `(profile_id, campaign_id)`
-    /// with `executed_at_utc >= now - 24h`.
+    /// over the trailing 24 hours, counting `EXECUTED`, `UNKNOWN`, and `IN_FLIGHT` attempts plus
+    /// standalone `mutation_ledger_24h` rows.
     ///
     /// Negative deltas never offset earlier increases. Malformed persisted timestamps fail closed
     /// with [`StoreError::CorruptData`]; integer overflow fails closed with
@@ -1583,84 +1734,54 @@ impl SqliteStore {
         campaign_id: &str,
         now: DateTime<Utc>,
     ) -> Result<i64, StoreError> {
-        require_non_empty("profile_id", profile_id)?;
-        require_non_empty("campaign_id", campaign_id)?;
-
-        let cutoff = now - Duration::hours(24);
-        let loose_cutoff =
-            format_rfc3339_nanos(cutoff - Duration::minutes(SQL_CUTOFF_PREFILTER_MARGIN_MINS));
-
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT delta_bps, executed_at_utc \
-             FROM mutation_ledger_24h \
-             WHERE profile_id = ?1 \
-               AND entity_type = 'campaign' \
-               AND entity_id = ?2 \
-               AND (julianday(executed_at_utc) IS NULL \
-                    OR julianday(executed_at_utc) >= julianday(?3))",
-        )
-        .bind(profile_id)
-        .bind(campaign_id)
-        .bind(&loose_cutoff)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut total = 0_i64;
-        for (delta_bps, executed_raw) in rows {
-            let executed_at = parse_rfc3339_utc(&executed_raw)?;
-            if executed_at >= cutoff && delta_bps > 0 {
-                total = total.checked_add(delta_bps).ok_or_else(|| {
-                    StoreError::ArithmeticOverflow(format!(
-                        "rolling 24h budget increase bps overflowed for campaign `{campaign_id}`"
-                    ))
-                })?;
-            }
-        }
-        Ok(total)
+        let mut conn = self.pool.acquire().await?;
+        limits::query_campaign_24h_increase_bps_in_tx(&mut conn, profile_id, campaign_id, now).await
     }
 
     /// Counts all bid updates (positive, zero, or negative delta) recorded for
-    /// `(profile_id, target_id)` with `executed_at_utc >= now - 24h`.
+    /// `(profile_id, target_id)` over the trailing 24 hours, counting `EXECUTED`, `UNKNOWN`, and
+    /// `IN_FLIGHT` attempts plus standalone `mutation_ledger_24h` rows.
     pub async fn target_updates_24h(
         &self,
         profile_id: &str,
         target_id: &str,
         now: DateTime<Utc>,
     ) -> Result<i64, StoreError> {
-        require_non_empty("profile_id", profile_id)?;
-        require_non_empty("target_id", target_id)?;
+        let mut conn = self.pool.acquire().await?;
+        limits::query_target_24h_updates_in_tx(&mut conn, profile_id, target_id, now).await
+    }
 
-        let cutoff = now - Duration::hours(24);
-        let loose_cutoff =
-            format_rfc3339_nanos(cutoff - Duration::minutes(SQL_CUTOFF_PREFILTER_MARGIN_MINS));
-
-        let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT executed_at_utc \
-             FROM mutation_ledger_24h \
-             WHERE profile_id = ?1 \
-               AND entity_type = 'target' \
-               AND entity_id = ?2 \
-               AND (julianday(executed_at_utc) IS NULL \
-                    OR julianday(executed_at_utc) >= julianday(?3))",
+    /// Sums positive budget increase cents across the whole account over the trailing 24 hours,
+    /// counting `EXECUTED`, `UNKNOWN`, and `IN_FLIGHT` attempts plus standalone ledger rows.
+    /// Decreases never earn back room.
+    pub async fn rolling_24h_account_budget_increase_cents(
+        &self,
+        profile_id: &str,
+        sealed_handle_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        limits::query_account_24h_budget_increase_cents_in_tx(
+            &mut conn,
+            profile_id,
+            sealed_handle_id,
+            now,
         )
-        .bind(profile_id)
-        .bind(target_id)
-        .bind(&loose_cutoff)
-        .fetch_all(&self.pool)
-        .await?;
+        .await
+    }
 
-        let mut count = 0_i64;
-        for executed_raw in rows {
-            let executed_at = parse_rfc3339_utc(&executed_raw)?;
-            if executed_at >= cutoff {
-                count = count.checked_add(1).ok_or_else(|| {
-                    StoreError::ArithmeticOverflow(format!(
-                        "24h target update count overflowed for target `{target_id}`"
-                    ))
-                })?;
-            }
-        }
-        Ok(count)
+    /// Counts target bid increases across the whole account over the trailing 24 hours,
+    /// counting `EXECUTED`, `UNKNOWN`, and `IN_FLIGHT` attempts plus standalone ledger rows.
+    /// Bid decreases never earn back room.
+    pub async fn rolling_24h_account_bid_increases(
+        &self,
+        profile_id: &str,
+        sealed_handle_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        limits::query_account_24h_bid_increases_in_tx(&mut conn, profile_id, sealed_handle_id, now)
+            .await
     }
 
     // -----------------------------------------------------------------------

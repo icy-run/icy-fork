@@ -11,11 +11,14 @@ use icy_guard::{
     Fido2CredentialRecord, IssuedNonceRecord, MutationAttemptRow, NoncePurpose, PolicyEvalRecord,
     PolicyTier, ReceiptSignature, RequestRecord, SPEND_RECEIPT_ALGORITHM,
     SPEND_RECEIPT_CANONICALIZATION, SPEND_RECEIPT_SCHEMA_VERSION, SignedSpendReceipt,
-    SpendReceiptPayload, StageOutboxRow, StageStatus, TOTP_LOCKOUT_WINDOW_SECS,
+    SpendReceiptPayload, StageOutboxRow, StageSeenValues, StageStatus, TOTP_LOCKOUT_WINDOW_SECS,
     UpstreamResponseRecord, UpstreamWriteOutcome, canonical_jcs_bytes,
-    compute_approval_challenge_sha256, sha256_hex,
+    compute_stage_challenge_sha256, sha256_hex,
 };
 use icy_receipt::{ReceiptSigner, SigningKey};
+use icy_store_sqlite::ads::limits::{
+    AttemptLimitRejection, AttemptRateLimits, AutoAttemptRecordOutcome,
+};
 use icy_store_sqlite::ads::{
     MutationLedgerEntry, NonceConsumeOutcome, SpendReceiptExportFilter, StageClaimOutcome,
     StageListFilter, StageTransitionOutcome, decode_spend_receipt_row,
@@ -52,8 +55,13 @@ fn make_stage_row(
     let canonical_args_bytes = canonical_jcs_bytes(&args).expect("jcs");
     let canonical_args_json = String::from_utf8(canonical_args_bytes).expect("utf8");
     let canonical_args_sha256 = sha256_hex(canonical_args_json.as_bytes());
+    let seen = StageSeenValues {
+        current_amount_cents: 10_000,
+        highest_bid_cents: None,
+        rule_budget_cents: None,
+    };
     let challenge_sha256 =
-        compute_approval_challenge_sha256(stage_id, &canonical_args_sha256, POLICY_BUNDLE_HASH);
+        compute_stage_challenge_sha256(stage_id, &canonical_args_sha256, POLICY_BUNDLE_HASH, &seen);
 
     StageOutboxRow {
         stage_id: stage_id.to_owned(),
@@ -69,6 +77,10 @@ fn make_stage_row(
         policy_bundle_sha256: POLICY_BUNDLE_HASH.to_owned(),
         schema_sha256: SCHEMA_HASH.to_owned(),
         matched_policy_ids_json: r#"["stage-permit-elevated-budget-update"]"#.to_owned(),
+        staged_current_amount_cents: seen.current_amount_cents,
+        staged_highest_bid_cents: seen.highest_bid_cents,
+        staged_rule_budget_cents: seen.rule_budget_cents,
+        staged_bid_settings_json: None,
         challenge_sha256,
         status: StageStatus::Pending,
         created_at_utc: fmt_ts(created_at),
@@ -93,6 +105,7 @@ fn make_approval_record(stage: &StageOutboxRow, approved_at: DateTime<Utc>) -> A
             signature_b64url: "c2lnbmF0dXJl".to_owned(),
         }),
         totp_window_unix: None,
+        seen_values: Some(stage.seen_values()),
     }
 }
 
@@ -120,6 +133,7 @@ fn make_staged_attempt(
         entity_type,
         entity_id: entity_id.to_owned(),
         delta_bps,
+        delta_cents: delta_bps,
         canonical_args_json: stage.canonical_args_json.clone(),
         canonical_args_sha256: stage.canonical_args_sha256.clone(),
         policy_bundle_sha256: stage.policy_bundle_sha256.clone(),
@@ -162,6 +176,7 @@ fn make_auto_attempt(
         entity_type,
         entity_id: entity_id.to_owned(),
         delta_bps,
+        delta_cents: delta_bps,
         canonical_args_json,
         canonical_args_sha256,
         policy_bundle_sha256: POLICY_BUNDLE_HASH.to_owned(),
@@ -1255,6 +1270,7 @@ async fn ledger_sums_over_exact_24h_boundary_mixed_formats_and_fail_closed_error
                     AdsEntityType::Target => "campaign_management-update_target_bid".to_owned(),
                 },
                 delta_bps,
+                delta_cents: delta_bps,
                 executed_at_utc,
                 attempt_id: None,
             })
@@ -1285,6 +1301,7 @@ async fn ledger_sums_over_exact_24h_boundary_mixed_formats_and_fail_closed_error
             entity_id: "camp-overflow".to_owned(),
             tool_name: "campaign_management-update_campaign_budget".to_owned(),
             delta_bps: i64::MAX,
+            delta_cents: i64::MAX,
             executed_at_utc: fmt_ts(now - Duration::minutes(2)),
             attempt_id: None,
         })
@@ -1297,6 +1314,7 @@ async fn ledger_sums_over_exact_24h_boundary_mixed_formats_and_fail_closed_error
             entity_id: "camp-overflow".to_owned(),
             tool_name: "campaign_management-update_campaign_budget".to_owned(),
             delta_bps: 1,
+            delta_cents: 1,
             executed_at_utc: fmt_ts(now - Duration::minutes(1)),
             attempt_id: None,
         })
@@ -2517,4 +2535,595 @@ async fn decode_spend_receipt_row_fails_closed_on_tampered_jcs_or_metadata() {
         })
         .await;
     assert!(matches!(bad_prev, Err(StoreError::InvalidInput(_))));
+}
+
+// ---------------------------------------------------------------------------
+// Item D: Persisted staged seen values & tamper protection
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn staged_seen_values_roundtrip_across_restart_and_tamper_fails_closed() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("seen-values.db");
+    let t0 = Utc::now();
+
+    let mut stage = make_stage_row(
+        "stage-seen-bid",
+        "ppc-bot",
+        "prof-seen",
+        "campaign_management-update_target_bid",
+        t0,
+        t0 + Duration::minutes(10),
+    );
+    let seen = StageSeenValues {
+        current_amount_cents: 80,
+        highest_bid_cents: Some(2000),
+        rule_budget_cents: None,
+    };
+    stage.staged_current_amount_cents = seen.current_amount_cents;
+    stage.staged_highest_bid_cents = seen.highest_bid_cents;
+    stage.staged_rule_budget_cents = seen.rule_budget_cents;
+    stage.staged_bid_settings_json = Some(
+        r#"{"bid_strategy":"SALES_UP_AND_DOWN","placement_bid_adjustments":[{"placement":"TOP_OF_SEARCH","percentage":900}]}"#
+            .to_owned(),
+    );
+    stage.challenge_sha256 = compute_stage_challenge_sha256(
+        &stage.stage_id,
+        &stage.canonical_args_sha256,
+        &stage.policy_bundle_sha256,
+        &seen,
+    );
+
+    {
+        let store = SqliteStore::open(&db_path).await.expect("open");
+        store.insert_stage_outbox(&stage).await.expect("insert");
+        store.close().await;
+    }
+
+    // Reopen fresh handle to simulate service restart.
+    let reopened = SqliteStore::open(&db_path).await.expect("reopen");
+    let loaded = reopened
+        .get_stage_outbox("stage-seen-bid")
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(loaded.seen_values(), seen);
+    assert_eq!(
+        loaded.staged_bid_settings_json,
+        stage.staged_bid_settings_json
+    );
+
+    // Tampering staged_highest_bid_cents directly in SQLite breaks challenge_sha256 integrity.
+    sqlx::query(
+        "UPDATE stage_outbox SET staged_highest_bid_cents = 100 WHERE stage_id = 'stage-seen-bid'",
+    )
+    .execute(reopened.pool())
+    .await
+    .expect("tamper seen value");
+
+    let attempt = make_staged_attempt(
+        "att-tampered-seen",
+        &stage,
+        AdsEntityType::Target,
+        "tgt-1",
+        2500,
+        t0 + Duration::seconds(1),
+    );
+    assert!(matches!(
+        reopened
+            .claim_stage_and_record_attempt(&attempt, t0 + Duration::seconds(1))
+            .await,
+        Err(StoreError::CorruptData(_))
+    ));
+    reopened.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// Item B: Transactional 24h whole-account & per-entity limits
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn transactional_whole_account_and_entity_limits_count_in_flight_executed_unknown_not_failed()
+{
+    let store = SqliteStore::open_in_memory().await.expect("open");
+    let t0 = Utc::now();
+
+    // 1. Unset max_account_budget_increase_24h_cents refuses EVERY budget or bid increase,
+    //    while allowing decreases!
+    let unset_limits = AttemptRateLimits {
+        max_account_budget_increase_24h_cents: None,
+        max_account_bid_increases_24h: 20,
+        max_campaign_24h_increase_bps: Some(2500),
+        max_target_prior_updates_24h: Some(0),
+    };
+    let mut b_inc = make_auto_attempt(
+        "att-unset-b",
+        "prof-1",
+        AdsEntityType::Campaign,
+        "camp-1",
+        "campaign_management-update_campaign_budget",
+        500,
+        t0,
+    );
+    b_inc.delta_cents = 500;
+    assert_eq!(
+        store
+            .record_auto_mutation_attempt_checked(&b_inc, &unset_limits, t0, |_| Ok(()))
+            .await
+            .unwrap(),
+        AutoAttemptRecordOutcome::LimitExceeded(
+            AttemptLimitRejection::AccountBudgetIncreaseCapUnset
+        )
+    );
+    let mut bid_inc = make_auto_attempt(
+        "att-unset-bid",
+        "prof-1",
+        AdsEntityType::Target,
+        "tgt-1",
+        "campaign_management-update_target_bid",
+        500,
+        t0,
+    );
+    bid_inc.delta_cents = 10;
+    assert_eq!(
+        store
+            .record_auto_mutation_attempt_checked(&bid_inc, &unset_limits, t0, |_| Ok(()))
+            .await
+            .unwrap(),
+        AutoAttemptRecordOutcome::LimitExceeded(
+            AttemptLimitRejection::AccountBudgetIncreaseCapUnset
+        )
+    );
+
+    // Budget decrease still works when unset (and never earns back room).
+    let mut b_dec = make_auto_attempt(
+        "att-unset-dec",
+        "prof-1",
+        AdsEntityType::Campaign,
+        "camp-1",
+        "campaign_management-update_campaign_budget",
+        -1000,
+        t0 + Duration::seconds(1),
+    );
+    b_dec.delta_cents = -5000;
+    assert!(matches!(
+        store
+            .record_auto_mutation_attempt_checked(
+                &b_dec,
+                &unset_limits,
+                t0 + Duration::seconds(1),
+                |_| Ok(())
+            )
+            .await
+            .unwrap(),
+        AutoAttemptRecordOutcome::Recorded(_)
+    ));
+    store
+        .finalize_attempt_with_receipt(
+            "att-unset-dec",
+            UpstreamWriteOutcome::Succeeded,
+            &fmt_ts(t0 + Duration::seconds(2)),
+            t0 + Duration::seconds(2),
+            None,
+            |prev| {
+                Ok::<_, StoreError>(build_signed_receipt_for_attempt(
+                    &b_dec,
+                    "rcpt-dec-1",
+                    prev,
+                    UpstreamWriteOutcome::Succeeded,
+                    t0 + Duration::seconds(2),
+                ))
+            },
+        )
+        .await
+        .unwrap();
+
+    // 2. With cap = 3000 cents: IN_FLIGHT (1000) + EXECUTED (1000) + UNKNOWN (1000) = 3000.
+    //    The prior -5000 decrease did NOT earn back room!
+    let limits = AttemptRateLimits {
+        max_account_budget_increase_24h_cents: Some(3000),
+        max_account_bid_increases_24h: 2,
+        max_campaign_24h_increase_bps: Some(2500),
+        max_target_prior_updates_24h: Some(0),
+    };
+
+    // a) IN_FLIGHT (+1000 cents on camp-a)
+    let mut a1 = make_auto_attempt(
+        "att-if",
+        "prof-1",
+        AdsEntityType::Campaign,
+        "camp-a",
+        "campaign_management-update_campaign_budget",
+        500,
+        t0 + Duration::seconds(3),
+    );
+    a1.delta_cents = 1000;
+    assert!(matches!(
+        store
+            .record_auto_mutation_attempt_checked(&a1, &limits, t0 + Duration::seconds(3), |_| Ok(()))
+            .await
+            .unwrap(),
+        AutoAttemptRecordOutcome::Recorded(snap) if snap.account_budget_increase_24h_cents == 0
+    ));
+
+    // b) EXECUTED (+1000 cents on camp-b)
+    let mut a2 = make_auto_attempt(
+        "att-ex",
+        "prof-1",
+        AdsEntityType::Campaign,
+        "camp-b",
+        "campaign_management-update_campaign_budget",
+        500,
+        t0 + Duration::seconds(4),
+    );
+    a2.delta_cents = 1000;
+    assert!(matches!(
+        store
+            .record_auto_mutation_attempt_checked(&a2, &limits, t0 + Duration::seconds(4), |_| Ok(()))
+            .await
+            .unwrap(),
+        AutoAttemptRecordOutcome::Recorded(snap) if snap.account_budget_increase_24h_cents == 1000
+    ));
+    store
+        .finalize_attempt_with_receipt(
+            "att-ex",
+            UpstreamWriteOutcome::Succeeded,
+            &fmt_ts(t0 + Duration::seconds(5)),
+            t0 + Duration::seconds(5),
+            None,
+            |prev| {
+                Ok::<_, StoreError>(build_signed_receipt_for_attempt(
+                    &a2,
+                    "rcpt-ex",
+                    prev,
+                    UpstreamWriteOutcome::Succeeded,
+                    t0 + Duration::seconds(5),
+                ))
+            },
+        )
+        .await
+        .unwrap();
+
+    // c) UNKNOWN (+1000 cents on camp-c)
+    let mut a3 = make_auto_attempt(
+        "att-unk",
+        "prof-1",
+        AdsEntityType::Campaign,
+        "camp-c",
+        "campaign_management-update_campaign_budget",
+        500,
+        t0 + Duration::seconds(6),
+    );
+    a3.delta_cents = 1000;
+    assert!(matches!(
+        store
+            .record_auto_mutation_attempt_checked(&a3, &limits, t0 + Duration::seconds(6), |_| Ok(()))
+            .await
+            .unwrap(),
+        AutoAttemptRecordOutcome::Recorded(snap) if snap.account_budget_increase_24h_cents == 2000
+    ));
+    store
+        .finalize_attempt_with_receipt(
+            "att-unk",
+            UpstreamWriteOutcome::Unknown,
+            &fmt_ts(t0 + Duration::seconds(7)),
+            t0 + Duration::seconds(7),
+            Some("timeout"),
+            |prev| {
+                Ok::<_, StoreError>(build_signed_receipt_for_attempt(
+                    &a3,
+                    "rcpt-unk",
+                    prev,
+                    UpstreamWriteOutcome::Unknown,
+                    t0 + Duration::seconds(7),
+                ))
+            },
+        )
+        .await
+        .unwrap();
+
+    // Now at 3000/3000 cents! A staged approval for +1 cent must be refused and stay PENDING!
+    let stage = make_stage_row(
+        "stage-over-cap",
+        "ppc-bot",
+        "prof-1",
+        "campaign_management-update_campaign_budget",
+        t0,
+        t0 + Duration::minutes(10),
+    );
+    store.insert_stage_outbox(&stage).await.unwrap();
+    let mut att_stage = make_staged_attempt(
+        "att-stage-over",
+        &stage,
+        AdsEntityType::Campaign,
+        "camp-d",
+        100,
+        t0 + Duration::seconds(8),
+    );
+    att_stage.delta_cents = 1;
+    let stage_limits = AttemptRateLimits {
+        max_account_budget_increase_24h_cents: Some(3000),
+        max_account_bid_increases_24h: 2,
+        max_campaign_24h_increase_bps: None,
+        max_target_prior_updates_24h: None,
+    };
+    assert_eq!(
+        store
+            .claim_stage_and_record_attempt_checked(
+                &att_stage,
+                &stage_limits,
+                t0 + Duration::seconds(8),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap(),
+        StageClaimOutcome::LimitExceeded(AttemptLimitRejection::AccountBudgetIncrease24hExceeded {
+            used_cents: 3000,
+            requested_cents: 1,
+            limit_cents: 3000,
+        })
+    );
+    assert_eq!(
+        store
+            .get_stage_outbox("stage-over-cap")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        StageStatus::Pending
+    );
+
+    // Finalizing the IN_FLIGHT attempt as FAILED (not sent) releases its 1000 cents room!
+    store
+        .finalize_attempt_not_sent("att-if", t0 + Duration::seconds(9), "connect failed")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .rolling_24h_account_budget_increase_cents("prof-1", "acme", t0 + Duration::seconds(10))
+            .await
+            .unwrap(),
+        2000
+    );
+    // Now the staged +1 cent claim succeeds!
+    assert!(matches!(
+        store
+            .claim_stage_and_record_attempt_checked(
+                &att_stage,
+                &stage_limits,
+                t0 + Duration::seconds(10),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap(),
+        StageClaimOutcome::Claimed(_)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_two_pools_one_db_file_cannot_exceed_24h_limits() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("two-pools-limits.db");
+    let t0 = Utc::now();
+
+    let setup = SqliteStore::open(&db_path).await.expect("setup");
+    setup.close().await;
+
+    // Two completely separate SqliteStore pools pointing at the SAME SQLite file (as if two
+    // separate services share one database).
+    let pool_a = Arc::new(SqliteStore::open(&db_path).await.expect("pool A"));
+    let pool_b = Arc::new(SqliteStore::open(&db_path).await.expect("pool B"));
+
+    // 1. Whole-account budget cap = 5000 cents; 30 concurrent +1000 cent budget increases across
+    //    separate campaigns split across pool A and pool B -> strictly 5 winners!
+    let budget_limits = AttemptRateLimits {
+        max_account_budget_increase_24h_cents: Some(5000),
+        max_account_bid_increases_24h: 20,
+        max_campaign_24h_increase_bps: Some(2500),
+        max_target_prior_updates_24h: Some(0),
+    };
+    let barrier = Arc::new(Barrier::new(30));
+    let mut handles = Vec::with_capacity(30);
+    for idx in 0..30 {
+        let store = if idx % 2 == 0 {
+            Arc::clone(&pool_a)
+        } else {
+            Arc::clone(&pool_b)
+        };
+        let barrier = Arc::clone(&barrier);
+        let limits = budget_limits.clone();
+        handles.push(tokio::spawn(async move {
+            let mut att = make_auto_attempt(
+                &format!("att-acct-b-{idx}"),
+                "prof-conc",
+                AdsEntityType::Campaign,
+                &format!("camp-{idx}"),
+                "campaign_management-update_campaign_budget",
+                1000,
+                t0 + Duration::milliseconds(idx as i64),
+            );
+            att.delta_cents = 1000;
+            barrier.wait().await;
+            store
+                .record_auto_mutation_attempt_checked(
+                    &att,
+                    &limits,
+                    t0 + Duration::seconds(1),
+                    |_| Ok(()),
+                )
+                .await
+        }));
+    }
+    let mut budget_winners = 0usize;
+    let mut budget_rejected = 0usize;
+    for h in handles {
+        match h.await.expect("join").expect("sqlite ok") {
+            AutoAttemptRecordOutcome::Recorded(_) => budget_winners += 1,
+            AutoAttemptRecordOutcome::LimitExceeded(
+                AttemptLimitRejection::AccountBudgetIncrease24hExceeded { .. },
+            ) => budget_rejected += 1,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert_eq!(budget_winners, 5, "exact whole-account budget cap");
+    assert_eq!(budget_rejected, 25);
+
+    // 2. Whole-account bid increase cap = 4; 20 concurrent bid increases across separate targets
+    //    split across pool A and pool B -> strictly 4 winners!
+    let bid_limits = AttemptRateLimits {
+        max_account_budget_increase_24h_cents: Some(500_000),
+        max_account_bid_increases_24h: 4,
+        max_campaign_24h_increase_bps: Some(2500),
+        max_target_prior_updates_24h: Some(0),
+    };
+    let barrier2 = Arc::new(Barrier::new(20));
+    let mut handles2 = Vec::with_capacity(20);
+    for idx in 0..20 {
+        let store = if idx % 2 == 0 {
+            Arc::clone(&pool_a)
+        } else {
+            Arc::clone(&pool_b)
+        };
+        let barrier2 = Arc::clone(&barrier2);
+        let limits = bid_limits.clone();
+        handles2.push(tokio::spawn(async move {
+            let mut att = make_auto_attempt(
+                &format!("att-acct-bid-{idx}"),
+                "prof-conc-bid",
+                AdsEntityType::Target,
+                &format!("tgt-{idx}"),
+                "campaign_management-update_target_bid",
+                500,
+                t0 + Duration::milliseconds(idx as i64),
+            );
+            att.delta_cents = 10;
+            barrier2.wait().await;
+            store
+                .record_auto_mutation_attempt_checked(
+                    &att,
+                    &limits,
+                    t0 + Duration::seconds(2),
+                    |_| Ok(()),
+                )
+                .await
+        }));
+    }
+    let mut bid_winners = 0usize;
+    let mut bid_rejected = 0usize;
+    for h in handles2 {
+        match h.await.expect("join").expect("sqlite ok") {
+            AutoAttemptRecordOutcome::Recorded(_) => bid_winners += 1,
+            AutoAttemptRecordOutcome::LimitExceeded(
+                AttemptLimitRejection::AccountBidIncreases24hExceeded { .. },
+            ) => bid_rejected += 1,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert_eq!(bid_winners, 4, "exact whole-account bid increase cap");
+    assert_eq!(bid_rejected, 16);
+
+    // 3. Per-campaign 24h bps cap = 2500 bps; 12 concurrent +1000 bps calls on ONE campaign
+    //    across both pools -> strictly 2 winners!
+    let camp_limits = AttemptRateLimits {
+        max_account_budget_increase_24h_cents: Some(500_000),
+        max_account_bid_increases_24h: 20,
+        max_campaign_24h_increase_bps: Some(2500),
+        max_target_prior_updates_24h: Some(0),
+    };
+    let barrier3 = Arc::new(Barrier::new(12));
+    let mut handles3 = Vec::with_capacity(12);
+    for idx in 0..12 {
+        let store = if idx % 2 == 0 {
+            Arc::clone(&pool_a)
+        } else {
+            Arc::clone(&pool_b)
+        };
+        let barrier3 = Arc::clone(&barrier3);
+        let limits = camp_limits.clone();
+        handles3.push(tokio::spawn(async move {
+            let mut att = make_auto_attempt(
+                &format!("att-camp-bps-{idx}"),
+                "prof-conc-camp",
+                AdsEntityType::Campaign,
+                "camp-single",
+                "campaign_management-update_campaign_budget",
+                1000,
+                t0 + Duration::milliseconds(idx as i64),
+            );
+            att.delta_cents = 500;
+            barrier3.wait().await;
+            store
+                .record_auto_mutation_attempt_checked(
+                    &att,
+                    &limits,
+                    t0 + Duration::seconds(3),
+                    |_| Ok(()),
+                )
+                .await
+        }));
+    }
+    let mut camp_winners = 0usize;
+    let mut camp_rejected = 0usize;
+    for h in handles3 {
+        match h.await.expect("join").expect("sqlite ok") {
+            AutoAttemptRecordOutcome::Recorded(_) => camp_winners += 1,
+            AutoAttemptRecordOutcome::LimitExceeded(
+                AttemptLimitRejection::CampaignBudgetIncrease24hExceeded { .. },
+            ) => camp_rejected += 1,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert_eq!(camp_winners, 2, "exact per-campaign 24h bps cap");
+    assert_eq!(camp_rejected, 10);
+
+    // 4. Per-target 24h update cap (max prior = 0); 12 concurrent calls on ONE target
+    //    across both pools -> strictly 1 winner!
+    let barrier4 = Arc::new(Barrier::new(12));
+    let mut handles4 = Vec::with_capacity(12);
+    for idx in 0..12 {
+        let store = if idx % 2 == 0 {
+            Arc::clone(&pool_a)
+        } else {
+            Arc::clone(&pool_b)
+        };
+        let barrier4 = Arc::clone(&barrier4);
+        let limits = camp_limits.clone();
+        handles4.push(tokio::spawn(async move {
+            let mut att = make_auto_attempt(
+                &format!("att-tgt-one-{idx}"),
+                "prof-conc-tgt",
+                AdsEntityType::Target,
+                "tgt-single",
+                "campaign_management-update_target_bid",
+                500,
+                t0 + Duration::milliseconds(idx as i64),
+            );
+            att.delta_cents = 10;
+            barrier4.wait().await;
+            store
+                .record_auto_mutation_attempt_checked(
+                    &att,
+                    &limits,
+                    t0 + Duration::seconds(4),
+                    |_| Ok(()),
+                )
+                .await
+        }));
+    }
+    let mut tgt_winners = 0usize;
+    let mut tgt_rejected = 0usize;
+    for h in handles4 {
+        match h.await.expect("join").expect("sqlite ok") {
+            AutoAttemptRecordOutcome::Recorded(_) => tgt_winners += 1,
+            AutoAttemptRecordOutcome::LimitExceeded(
+                AttemptLimitRejection::TargetUpdates24hExceeded { .. },
+            ) => tgt_rejected += 1,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert_eq!(tgt_winners, 1, "exact per-target 24h update cap");
+    assert_eq!(tgt_rejected, 11);
+
+    pool_a.close().await;
+    pool_b.close().await;
 }
