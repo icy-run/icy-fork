@@ -9,6 +9,7 @@
 //! A failed copy never stops a call. It is logged, tried again, and `icy audit verify` shows how far
 //! the copy reaches.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,25 +19,34 @@ use chrono::Utc;
 use clap::Subcommand;
 use icy_config::{ReceiptsConfig, parse_config};
 use icy_receipt::{Head, ReceiptSigner, VerifyingKey};
+use icy_store_sqlite::ads_watch::SpendReceiptIndexEntry;
 use icy_store_sqlite::{ReceiptReport, SqliteStore, StoreError};
 use icy_types::{CloudToDevice, FreezeScope};
 use reqwest::{Method, StatusCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::error::{LocalError, LocalResult};
 use crate::freeze::{FreezeLatch, FreezeSource};
 use crate::keys::{
-    DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair, create_private_dir,
-    default_icy_home_dir, parse_verifying_key_hex,
+    DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair, SpendReceiptKeyPair,
+    create_private_dir, default_icy_home_dir, parse_verifying_key_hex, write_secret_file_0600,
 };
 use crate::receipt_record::{self, AcceptedRestore, ReceiptRecord};
 
 const GITHUB_API: &str = "https://api.github.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Folder inside the private GitHub repository holding Amazon Ads spend-receipt heads.
+const SPEND_RECEIPTS_FOLDER: &str = "spend-receipts";
+/// Public metadata filename copied by `icy audit copy` when `spend_receipt.key` exists (never holds private key bytes).
+const SPEND_KEY_META_FILENAME: &str = "spend_receipt.json";
+/// Retry delay when a spend-receipt copy attempt fails transiently.
+const SPEND_COPY_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Name of the log in a folder made by `icy audit copy`.
 const COPIED_LOG: &str = "icy.db";
 /// Time between notes in `~/.icy`.
@@ -116,6 +126,8 @@ pub struct ReceiptTasks {
     record: Arc<Mutex<ReceiptRecord>>,
     key: VerifyingKey,
     copy: Option<Arc<GitHubCopy>>,
+    spend_key_id: Option<String>,
+    spend_notify: Arc<Notify>,
 }
 
 impl Drop for ReceiptTasks {
@@ -127,7 +139,14 @@ impl Drop for ReceiptTasks {
 }
 
 impl ReceiptTasks {
-    /// Notes and copies the last receipt before icy stops.
+    /// Returns a notifier that wakes the background GitHub copy loop after a new spend receipt
+    /// commits (non-blocking).
+    #[must_use]
+    pub fn spend_receipt_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.spend_notify)
+    }
+
+    /// Notes and copies the last receipt (and newest spend receipt per profile) before icy stops.
     pub async fn finish(&mut self) {
         for task in self.tasks.drain(..) {
             task.abort();
@@ -137,23 +156,46 @@ impl ReceiptTasks {
         }
         if let Some(copy) = self.copy.take() {
             copy.copy_newest(&self.store, &mut None).await;
+            let mut spend_copied = BTreeMap::new();
+            let _ = copy
+                .copy_newest_spend_receipts(
+                    &self.store,
+                    self.spend_key_id.as_deref(),
+                    &mut spend_copied,
+                )
+                .await;
         }
     }
 }
 
 /// Starts signing receipts with the device key. Fails if the first can't be written or noted, or if a
 /// copy is set up without its token: icy shouldn't look protected when it isn't.
-pub(crate) async fn start(
+#[cfg(test)]
+async fn start(
+    store: SqliteStore,
+    device: &DeviceKeyPair,
+    freezes: &Arc<FreezeLatch>,
+    config: Option<&ReceiptsConfig>,
+    record: ReceiptRecord,
+) -> LocalResult<(SqliteStore, ReceiptTasks)> {
+    start_with_spend_key(store, device, freezes, config, record, None).await
+}
+
+/// Starts signing receipts and optionally also copies Amazon Ads spend-receipt heads for
+/// `spend_key_id` into the configured private GitHub repository under `spend-receipts/`.
+pub(crate) async fn start_with_spend_key(
     store: SqliteStore,
     device: &DeviceKeyPair,
     freezes: &Arc<FreezeLatch>,
     config: Option<&ReceiptsConfig>,
     mut record: ReceiptRecord,
+    spend_key_id: Option<String>,
 ) -> LocalResult<(SqliteStore, ReceiptTasks)> {
     let copy = config
         .map(|config| GitHubCopy::from_config(config, device.public_key_hex()))
         .transpose()?
         .map(Arc::new);
+    let spend_notify = Arc::new(Notify::new());
     let mut changes = freezes.subscribe();
     let logged = store.logged_freezes().await?;
     for entry in freezes.restore(&logged, device.device_id())? {
@@ -233,13 +275,25 @@ pub(crate) async fn start(
     if let (Some(copy), Some(config)) = (&copy, config) {
         let (copy, log) = (Arc::clone(copy), store.clone());
         let interval = Duration::from_secs(config.interval_secs);
+        let spend_key_id_bg = spend_key_id.clone();
+        let spend_notify_bg = Arc::clone(&spend_notify);
         tasks.push(tokio::spawn(async move {
             let mut copied = None;
+            let mut spend_copied = BTreeMap::new();
             loop {
                 copy.copy_newest(&log, &mut copied).await;
+                let spend_ok = copy
+                    .copy_newest_spend_receipts(&log, spend_key_id_bg.as_deref(), &mut spend_copied)
+                    .await;
+                let wait = if spend_ok {
+                    interval
+                } else {
+                    interval.min(SPEND_COPY_RETRY_DELAY)
+                };
                 tokio::select! {
-                    () = tokio::time::sleep(interval) => {}
+                    () = tokio::time::sleep(wait) => {}
                     () = log.important_receipt() => tokio::time::sleep(SETTLE).await,
+                    () = spend_notify_bg.notified() => tokio::time::sleep(SETTLE).await,
                 }
             }
         }));
@@ -250,6 +304,8 @@ pub(crate) async fn start(
         record,
         key,
         copy,
+        spend_key_id,
+        spend_notify,
     };
     Ok((store, tasks))
 }
@@ -290,6 +346,48 @@ impl std::fmt::Debug for GitHubCopy {
             .field("token", &"<REDACTED>")
             .finish_non_exhaustive()
     }
+}
+
+/// Deterministic domain-separated SHA-256 hash used to name an Amazon Ads profile folder in
+/// the private GitHub outside copy so raw profile IDs and account names never leave this computer.
+#[must_use]
+pub fn spend_receipt_profile_hash(profile_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"icy.v1.spend_receipt_profile\0");
+    hasher.update(profile_id.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// One copied Amazon Ads spend-receipt head stored in a private GitHub repository under:
+/// `spend-receipts/<key_id>/<profile_hash>/<YYYY-MM-DD>/<seq:012>-<hash>.txt`.
+///
+/// Contains only the spend-receipt public key ID, hashed profile ID, receipt number, and payload
+/// SHA-256 hash: never an account name, raw profile ID, campaign, or dollar amount.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendReceiptCopyHead {
+    /// Spend-receipt Ed25519 public key ID (64 lowercase hex chars).
+    pub key_id: String,
+    /// Hashed Amazon Ads profile ID (`spend_receipt_profile_hash`, 64 lowercase hex chars).
+    pub profile_hash: String,
+    /// Monotonic SQLite spend receipt sequence number.
+    pub seq: u64,
+    /// Lowercase hex SHA-256 of canonical JCS spend receipt payload.
+    pub hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpendKeyPublicMetadata {
+    key_id: String,
+    pubkey_b64url: String,
+}
+
+fn is_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn folder_for(public_key: &str) -> &str {
@@ -462,6 +560,163 @@ impl GitHubCopy {
         Ok(heads)
     }
 
+    /// Copies the newest spend receipt for each Amazon Ads profile into the private GitHub
+    /// repository under `spend-receipts/<key_id>/<profile_hash>/...`.
+    ///
+    /// Problems are only logged so a failing copy never blocks a call and will retry on the next
+    /// tick. Returns `true` if every profile copied cleanly (or nothing needed copying), and
+    /// `false` if any profile failed and should be retried soon.
+    pub async fn copy_newest_spend_receipts(
+        &self,
+        store: &SqliteStore,
+        expected_key_id: Option<&str>,
+        copied: &mut BTreeMap<String, (u64, String)>,
+    ) -> bool {
+        let heads = match store.list_spend_receipt_heads().await {
+            Ok(heads) => heads,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "could not read newest spend receipts for outside copy; icy will try again"
+                );
+                return false;
+            }
+        };
+
+        let mut all_ok = true;
+        for head in heads {
+            if let Some(expected) = expected_key_id
+                && head.key_id != expected
+            {
+                continue;
+            }
+            let Ok(seq) = u64::try_from(head.seq) else {
+                continue;
+            };
+            let profile_hash = spend_receipt_profile_hash(&head.pinned_profile_id);
+            if copied
+                .get(&profile_hash)
+                .is_some_and(|(prev_seq, prev_hash)| {
+                    *prev_seq == seq && prev_hash == &head.payload_sha256
+                })
+            {
+                continue;
+            }
+            let copy_head = SpendReceiptCopyHead {
+                key_id: head.key_id,
+                profile_hash: profile_hash.clone(),
+                seq,
+                hash: head.payload_sha256.clone(),
+            };
+            match self.put_spend_head(&copy_head).await {
+                Ok(()) => {
+                    copied.insert(profile_hash, (seq, head.payload_sha256));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        profile_hash = %copy_head.profile_hash,
+                        seq = copy_head.seq,
+                        "the newest spend receipt was not copied; icy will try again"
+                    );
+                    all_ok = false;
+                }
+            }
+        }
+        all_ok
+    }
+
+    /// Adds one spend-receipt head copy under `spend-receipts/<key_id>/<profile_hash>/<day>/<seq>-<hash>.txt`.
+    /// Refuses any repository that is not private, and refuses non-hex identifiers so no account,
+    /// campaign, raw profile ID, or amount can ever be sent.
+    pub async fn put_spend_head(&self, head: &SpendReceiptCopyHead) -> LocalResult<()> {
+        if !is_hex_64(&head.key_id) || !is_hex_64(&head.profile_hash) || !is_hex_64(&head.hash) {
+            return Err(copy_error(
+                "spend receipt copy head contains invalid hex identifier",
+            ));
+        }
+        let (status, about) = self.request(Method::GET, "", None).await?;
+        if status != StatusCode::OK {
+            return Err(self.refusal(status));
+        }
+        if about["private"] != json!(true) {
+            return Err(copy_error(format!(
+                "{} isn't private, so nothing was sent",
+                self.repo
+            )));
+        }
+        let now = Utc::now();
+        let path = format!(
+            "/contents/{SPEND_RECEIPTS_FOLDER}/{}/{}/{}/{:012}-{}.txt",
+            head.key_id,
+            head.profile_hash,
+            now.format("%Y-%m-%d"),
+            head.seq,
+            head.hash
+        );
+        let text = format!("Copied {}\n", now.to_rfc3339());
+        let body = json!({
+            "message": format!("Spend receipt {}", head.seq),
+            "content": base64::engine::general_purpose::STANDARD.encode(text),
+        });
+        let (status, _) = self.request(Method::PUT, &path, Some(&body)).await?;
+        match status {
+            StatusCode::CREATED => Ok(()),
+            StatusCode::UNPROCESSABLE_ENTITY => {
+                match self.request(Method::GET, &path, None).await?.0 {
+                    StatusCode::OK => Ok(()),
+                    _ => Err(self.refusal(status)),
+                }
+            }
+            _ => Err(self.refusal(status)),
+        }
+    }
+
+    /// Lists every copied Amazon Ads spend-receipt head stored under `spend-receipts/<key_id>/`.
+    pub async fn spend_heads(&self, key_id: &str) -> LocalResult<Vec<SpendReceiptCopyHead>> {
+        if !is_hex_64(key_id) {
+            return Err(copy_error("invalid spend receipt key_id"));
+        }
+        let Some(root) = self.tree("HEAD", false).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(spend_root) = subfolder(&root, SPEND_RECEIPTS_FOLDER) else {
+            return Ok(Vec::new());
+        };
+        let spend_tree = self.tree(&spend_root, false).await?.unwrap_or_default();
+        let Some(ours) = subfolder(&spend_tree, key_id) else {
+            return Ok(Vec::new());
+        };
+
+        let mut heads = Vec::new();
+        let mut folders = vec![(String::new(), ours)];
+        while let Some((path, sha)) = folders.pop() {
+            let mut tree = self.tree(&sha, true).await?.unwrap_or_default();
+            let whole = tree["truncated"] != json!(true);
+            if !whole {
+                tree = self.tree(&sha, false).await?.unwrap_or_default();
+                if tree["truncated"] == json!(true) {
+                    return Err(copy_error(
+                        "a spend-receipt folder has too many files to list",
+                    ));
+                }
+            }
+            for entry in tree["tree"].as_array().into_iter().flatten() {
+                let name = entry["path"].as_str().unwrap_or_default();
+                let full = format!("{path}{name}");
+                if entry["type"] == "blob" {
+                    heads.push(read_spend_head(key_id, &full).ok_or_else(|| {
+                        copy_error(format!("{full} isn't a spend-receipt file that icy wrote"))
+                    })?);
+                } else if !whole {
+                    let sha = entry["sha"].as_str().unwrap_or_default().to_owned();
+                    folders.push((format!("{full}/"), sha));
+                }
+            }
+        }
+        Ok(heads)
+    }
+
     /// Lists a folder, or `None` for a repository without files.
     async fn tree(&self, sha: &str, recursive: bool) -> LocalResult<Option<Value>> {
         let query = if recursive { "?recursive=1" } else { "" };
@@ -497,6 +752,50 @@ fn read_head(path: &str) -> Option<Head> {
     })
 }
 
+/// Reads `<profile_hash>/<day>/<number>-<hash>.txt`.
+fn read_spend_head(key_id: &str, path: &str) -> Option<SpendReceiptCopyHead> {
+    let mut parts = path.split('/');
+    let (profile_hash, _day, file) = (parts.next()?, parts.next()?, parts.next()?);
+    let (seq, hash) = file.strip_suffix(".txt")?.split_once('-')?;
+    let valid = is_hex_64(profile_hash) && is_hex_64(hash) && parts.next().is_none();
+    valid.then_some(())?;
+    Some(SpendReceiptCopyHead {
+        key_id: key_id.to_owned(),
+        profile_hash: profile_hash.to_owned(),
+        seq: seq.parse().ok()?,
+        hash: hash.to_owned(),
+    })
+}
+
+/// Reads spend-receipt outside-copy heads for `key_id` using `[receipts]` from `config_path`
+/// (with an optional API base URL override for loopback tests).
+pub async fn fetch_spend_copy_heads_from_config(
+    config_path: &Path,
+    key_id: &str,
+    api_override: Option<&str>,
+) -> LocalResult<Vec<SpendReceiptCopyHead>> {
+    let Some(cfg) = read_config(config_path).await? else {
+        return Err(LocalError::Cli(format!(
+            "no [receipts] outside copy is configured in {}",
+            config_path.display()
+        )));
+    };
+    let copy = match api_override {
+        Some(api) => {
+            let token = std::env::var(&cfg.token_env).unwrap_or_default();
+            if token.trim().is_empty() {
+                return Err(copy_error(format!(
+                    "[receipts] is set, but the {} environment variable doesn't hold a GitHub token",
+                    cfg.token_env
+                )));
+            }
+            GitHubCopy::new(&cfg, token.trim(), key_id.to_owned(), api)?
+        }
+        None => GitHubCopy::from_config(&cfg, key_id.to_owned())?,
+    };
+    copy.spend_heads(key_id).await
+}
+
 // ---- icy audit verify ----
 
 /// Runs `icy audit ...`.
@@ -514,15 +813,29 @@ pub(crate) async fn run(command: AuditCommand) -> LocalResult<String> {
         } => {
             let home = home(key_dir);
             let keys = trusted_keys(&home, &trust_key)?;
-            let copy = match read_config(&config).await? {
-                Some(config) => Some(read_copies(&config, &keys).await),
+            let receipts_cfg = read_config(&config).await?;
+            let copy = match &receipts_cfg {
+                Some(cfg) => Some(read_copies(cfg, &keys).await),
+                None => None,
+            };
+            let spend_copy = match &receipts_cfg {
+                Some(cfg) => {
+                    let store = open_log(&db).await?;
+                    let key_ids = collect_spend_key_ids(&home, &store).await?;
+                    store.close().await;
+                    if key_ids.is_empty() {
+                        None
+                    } else {
+                        Some(read_spend_copies(cfg, &key_ids).await)
+                    }
+                }
                 None => None,
             };
             let owned = Owned {
                 earlier_logs: earlier_log,
                 restores: accepted_restore,
             };
-            verify(&db, &home, keys, copy, &owned, json).await
+            verify_with_spend_copy(&db, &home, keys, copy, spend_copy, &owned, json).await
         }
         AuditCommand::AcceptRestore { db, key_dir, yes } => {
             accept_restore(&db, &home(key_dir), yes).await
@@ -558,6 +871,21 @@ async fn copy_log(db: &Path, home: &Path, to: &Path) -> LocalResult<String> {
         home.join(DEVICE_META_FILENAME),
         to.join(DEVICE_META_FILENAME),
     )?;
+    // If this device has an Amazon Ads spend-receipt key, copy ONLY its public key ID metadata
+    // (never the private key) so `icy audit verify` on the copy can check the spend-receipt copy.
+    if let Some(spend_kp) = SpendReceiptKeyPair::load_optional_from_dir(home)? {
+        let meta = SpendKeyPublicMetadata {
+            key_id: spend_kp.key_id(),
+            pubkey_b64url: spend_kp.public_key_b64url(),
+        };
+        let raw = serde_json::to_string_pretty(&meta)?;
+        write_secret_file_0600(&to.join(SPEND_KEY_META_FILENAME), raw.as_bytes())?;
+    } else if home.join(SPEND_KEY_META_FILENAME).is_file() {
+        std::fs::copy(
+            home.join(SPEND_KEY_META_FILENAME),
+            to.join(SPEND_KEY_META_FILENAME),
+        )?;
+    }
     // The notes first: a log may be ahead of them, never behind.
     receipt_record::copy_notes(home, db, chain_of(&store).await, to, COPIED_LOG)?;
     let copied = store.copy_to(&to.join(COPIED_LOG)).await;
@@ -621,14 +949,44 @@ struct Compared {
     unread: Option<String>,
     /// Restores the owner accepted on this computer.
     accepted: Vec<AcceptedRestore>,
+    /// Per-profile-hash `(copied_max_seq, local_max_seq)` summary for Amazon Ads spend receipts.
+    spend_copied: BTreeMap<String, (u64, u64)>,
 }
 
 /// Checks the log in `db`. `copy` is what the outside copy holds, or why it couldn't be read.
+#[cfg(test)]
 async fn verify(
     db: &Path,
     home: &Path,
     keys: Vec<VerifyingKey>,
     copy: Option<LocalResult<Vec<Head>>>,
+    owned: &Owned,
+    json: bool,
+) -> LocalResult<String> {
+    verify_with_spend_copy(db, home, keys, copy, None, owned, json).await
+}
+
+/// Verifies a local `icy.db` log and its Amazon Ads `spend_receipts` against explicit outside
+/// copies (primarily for integration tests of `icy audit verify` with a fake GitHub server).
+pub async fn verify_log_with_spend_copy(
+    db: &Path,
+    home: &Path,
+    keys: Vec<VerifyingKey>,
+    copy: Option<LocalResult<Vec<Head>>>,
+    spend_copy: Option<LocalResult<Vec<SpendReceiptCopyHead>>>,
+    json: bool,
+) -> LocalResult<String> {
+    verify_with_spend_copy(db, home, keys, copy, spend_copy, &Owned::default(), json).await
+}
+
+/// Checks both icy's main receipt chain and (when present/configured) Amazon Ads spend-receipt
+/// chains against their outside GitHub copies.
+async fn verify_with_spend_copy(
+    db: &Path,
+    home: &Path,
+    keys: Vec<VerifyingKey>,
+    copy: Option<LocalResult<Vec<Head>>>,
+    spend_copy: Option<LocalResult<Vec<SpendReceiptCopyHead>>>,
     owned: &Owned,
     json: bool,
 ) -> LocalResult<String> {
@@ -639,6 +997,16 @@ async fn verify(
         Some(Ok(heads)) => Some(heads),
         Some(Err(err)) => {
             compared.unread = Some(err.to_string());
+            None
+        }
+        None => None,
+    };
+    let spend_copied_heads = match spend_copy {
+        Some(Ok(heads)) => Some(heads),
+        Some(Err(err)) => {
+            if compared.unread.is_none() {
+                compared.unread = Some(err.to_string());
+            }
             None
         }
         None => None,
@@ -660,6 +1028,7 @@ async fn verify(
             back.push(lost.seq);
         }
     }
+    let spend_index = store.list_spend_receipt_index().await?;
     let outside = noted.heads.iter().chain(copied.iter().flatten());
     let checked = store
         .check_receipts(keys, outside.cloned().collect(), &owned.earlier_logs)
@@ -697,6 +1066,15 @@ async fn verify(
         ));
     }
 
+    if let Some(spend_heads) = &spend_copied_heads {
+        let (spend_problems, spend_summary) =
+            compare_spend_index_with_copy(&spend_index, spend_heads);
+        for problem in spend_problems {
+            report.problems.add(problem);
+        }
+        compared.spend_copied = spend_summary;
+    }
+
     let chain = report.chain.head.as_ref().map(|head| head.chain);
     let reach = |heads: &[Head]| {
         let ours = heads.iter().filter(|head| Some(head.chain) == chain);
@@ -711,6 +1089,9 @@ async fn verify(
         value["copied_up_to"] = json!(compared.copied);
         value["accepted_restores"] = json!(compared.accepted);
         value["copy_error"] = json!(compared.unread);
+        if !compared.spend_copied.is_empty() {
+            value["spend_receipts_copied"] = json!(compared.spend_copied);
+        }
         value["not_shown"] = json!(not_shown(&report, &compared));
         serde_json::to_string_pretty(&value)?
     } else {
@@ -839,6 +1220,12 @@ fn describe(report: &ReceiptReport, compared: &Compared) -> String {
         (None, Some(copied)) => format!("Outside copy: reaches receipt {copied} of {last}."),
         (None, None) => "No outside copy is set up.".to_owned(),
     });
+    for (profile_hash, (copied_seq, local_seq)) in &compared.spend_copied {
+        lines.push(format!(
+            "Spend receipts outside copy (profile hash {}): reaches receipt {copied_seq} of {local_seq}.",
+            &profile_hash[..16.min(profile_hash.len())]
+        ));
+    }
     if !report.problems.is_empty() && compared.copied.is_some() && !compared.accepted.is_empty() {
         lines.push(
             "If the outside copy differs because of a restore you accepted, add \
@@ -868,6 +1255,118 @@ async fn read_copies(config: &ReceiptsConfig, keys: &[VerifyingKey]) -> LocalRes
         heads.extend(copy.heads().await?);
     }
     Ok(heads)
+}
+
+async fn read_spend_copies(
+    config: &ReceiptsConfig,
+    key_ids: &[String],
+) -> LocalResult<Vec<SpendReceiptCopyHead>> {
+    let mut heads = Vec::new();
+    for key_id in key_ids {
+        let copy = GitHubCopy::from_config(config, key_id.clone())?;
+        heads.extend(copy.spend_heads(key_id).await?);
+    }
+    Ok(heads)
+}
+
+async fn collect_spend_key_ids(home: &Path, store: &SqliteStore) -> LocalResult<Vec<String>> {
+    let mut ids = BTreeSet::new();
+    if let Some(spend_kp) = SpendReceiptKeyPair::load_optional_from_dir(home)? {
+        ids.insert(spend_kp.key_id());
+    }
+    if let Ok(raw) = std::fs::read_to_string(home.join(SPEND_KEY_META_FILENAME))
+        && let Ok(meta) = serde_json::from_str::<SpendKeyPublicMetadata>(&raw)
+        && is_hex_64(&meta.key_id)
+    {
+        ids.insert(meta.key_id);
+    }
+    for kid in store.list_spend_receipt_key_ids().await? {
+        if is_hex_64(&kid) {
+            ids.insert(kid);
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+/// Compares local `spend_receipts` rows against outside-copy [`SpendReceiptCopyHead`]s, detecting
+/// any cut-off end, missing profile chain, or rewritten receipt hash.
+fn compare_spend_index_with_copy(
+    local_entries: &[SpendReceiptIndexEntry],
+    outside_heads: &[SpendReceiptCopyHead],
+) -> (Vec<String>, BTreeMap<String, (u64, u64)>) {
+    let mut local_by_profile: BTreeMap<String, BTreeMap<u64, (String, String)>> = BTreeMap::new();
+    for entry in local_entries {
+        if let Ok(seq) = u64::try_from(entry.seq) {
+            let phash = spend_receipt_profile_hash(&entry.pinned_profile_id);
+            local_by_profile
+                .entry(phash)
+                .or_default()
+                .insert(seq, (entry.payload_sha256.clone(), entry.key_id.clone()));
+        }
+    }
+
+    let mut problems = Vec::new();
+    let mut summary: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+
+    // Group outside heads by profile_hash, ordered by seq.
+    let mut outside_by_profile: BTreeMap<&str, Vec<&SpendReceiptCopyHead>> = BTreeMap::new();
+    for head in outside_heads {
+        outside_by_profile
+            .entry(&head.profile_hash)
+            .or_default()
+            .push(head);
+    }
+
+    for (phash, mut heads) in outside_by_profile {
+        heads.sort_by_key(|h| h.seq);
+        let max_copied_seq = heads.last().map_or(0, |h| h.seq);
+        let local_map = local_by_profile.get(phash);
+        let local_max_seq = local_map
+            .and_then(|m| m.keys().next_back().copied())
+            .unwrap_or(0);
+        summary.insert(phash.to_owned(), (max_copied_seq, local_max_seq));
+
+        let Some(local_map) = local_map else {
+            let newest = heads.last().expect("non-empty heads");
+            problems.push(format!(
+                "Spend receipts for profile hash {phash} are missing from the log, but the outside \
+                 copy has receipt {} ({}).",
+                newest.seq, newest.hash
+            ));
+            continue;
+        };
+
+        for head in heads {
+            if head.seq > local_max_seq {
+                problems.push(format!(
+                    "Spend receipts for profile hash {phash} end at receipt {local_max_seq}, but \
+                     the outside copy has receipt {} ({}). Receipts were cut off the end.",
+                    head.seq, head.hash
+                ));
+            } else {
+                match local_map.get(&head.seq) {
+                    Some((local_hash, local_kid))
+                        if local_hash == &head.hash && local_kid == &head.key_id => {}
+                    Some(_) => {
+                        problems.push(format!(
+                            "Spend receipt {} for profile hash {phash} differs from the outside \
+                             copy ({}).",
+                            head.seq, head.hash
+                        ));
+                    }
+                    None => {
+                        problems.push(format!(
+                            "Spend receipt {} for profile hash {phash} is missing from the log, \
+                             but the outside copy has it ({}).",
+                            head.seq, head.hash
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    (problems, summary)
 }
 
 /// `[receipts]` from `icy.toml`, or `None` if either is missing.
