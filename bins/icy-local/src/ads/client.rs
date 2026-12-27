@@ -797,7 +797,7 @@ mod response_parser {
     }
 
     enum McpToolPayload {
-        IsError,
+        IsError { uncertain: bool },
         Object(Map<String, Value>),
     }
 
@@ -920,7 +920,7 @@ mod response_parser {
 
         match extract_mcp_tool_payload(&result_val) {
             Ok(McpToolPayload::Object(obj)) => Ok(obj),
-            Ok(McpToolPayload::IsError) => Err(GuardError::Upstream(format!(
+            Ok(McpToolPayload::IsError { .. }) => Err(GuardError::Upstream(format!(
                 "Amazon Ads {op} returned MCP isError=true for account '{sealed_handle_id}' (response_sha256={body_sha})"
             ))),
             Err(reason) => Err(GuardError::Upstream(format!(
@@ -966,6 +966,7 @@ mod response_parser {
             GuardError::Upstream("query_campaign campaign entry is not a JSON object".to_owned())
         })?;
         reject_present_errors(item, "query_campaign campaign entry")?;
+        reject_global_marketplace_campaign(item, "query_campaign")?;
 
         let campaign_id = require_non_empty_str(item, "campaignId", "query_campaign")?;
         if campaign_id != expected_campaign_id {
@@ -1083,6 +1084,7 @@ mod response_parser {
             GuardError::Upstream("query_campaign campaign entry is not a JSON object".to_owned())
         })?;
         reject_present_errors(item, "query_campaign campaign entry")?;
+        reject_global_marketplace_campaign(item, "query_campaign bidSettings")?;
 
         let campaign_id = require_non_empty_str(item, "campaignId", "query_campaign")?;
         if campaign_id != expected_campaign_id {
@@ -1378,6 +1380,15 @@ mod response_parser {
             GuardError::Upstream("query_ad_group entry is not a JSON object".to_owned())
         })?;
         reject_present_errors(item, "query_ad_group entry")?;
+        for opt_key in ["optimization", "optimizations"] {
+            if let Some(opt_val) = item.get(opt_key)
+                && !opt_val.is_null()
+            {
+                return Err(GuardError::Upstream(format!(
+                    "query_ad_group entry has unsupported non-null '{opt_key}' (fail-closed)"
+                )));
+            }
+        }
 
         let ad_group_id = require_non_empty_str(item, "adGroupId", "query_ad_group")?;
         if ad_group_id != expected_ad_group_id {
@@ -1562,7 +1573,14 @@ mod response_parser {
         };
 
         let payload_obj = match extract_mcp_tool_payload(&result_val) {
-            Ok(McpToolPayload::IsError) => {
+            Ok(McpToolPayload::IsError { uncertain: true }) => {
+                return (
+                    UpstreamWriteOutcome::Unknown,
+                    "amazon ads write outcome unknown: mcp isError=true (uncertain/server error)"
+                        .to_owned(),
+                );
+            }
+            Ok(McpToolPayload::IsError { uncertain: false }) => {
                 return (
                     UpstreamWriteOutcome::Refused,
                     "amazon ads write refused: mcp isError=true".to_owned(),
@@ -1795,6 +1813,11 @@ mod response_parser {
                     if m.is_empty() {
                         return Err("empty error entry object");
                     }
+                    if let Some(idx) = m.get("index")
+                        && idx.as_i64() != Some(0)
+                    {
+                        return Err("ErrorsIndex 'index' must be 0");
+                    }
                     // API v1 ErrorsIndex requires `errors` to have minItems: 1 when present.
                     if let Some(inner_errs) = m.get("errors") {
                         match inner_errs.as_array() {
@@ -1804,12 +1827,25 @@ mod response_parser {
                             }
                         }
                     }
+                    if value_has_uncertain_error_code(entry) {
+                        return Err("upstream reported uncertain internal/server error");
+                    }
                 }
                 Ok(arr.len())
             }
             Some(Value::Object(m)) if m.is_empty() => Err("empty error object"),
-            Some(Value::Object(_)) => Ok(1),
-            Some(Value::String(s)) if !s.trim().is_empty() => Ok(1),
+            Some(v @ Value::Object(_)) => {
+                if value_has_uncertain_error_code(v) {
+                    return Err("upstream reported uncertain internal/server error");
+                }
+                Ok(1)
+            }
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                if is_uncertain_error_text(s) {
+                    return Err("upstream reported uncertain internal/server error");
+                }
+                Ok(1)
+            }
             Some(_) => Err("unexpected error field type"),
         }
     }
@@ -1818,9 +1854,15 @@ mod response_parser {
         let Some(obj) = item.as_object() else {
             return ItemOutcome::Unknown;
         };
+        if obj.is_empty() {
+            return ItemOutcome::Unknown;
+        }
         if let Some(idx) = obj.get("index")
             && idx.as_i64() != Some(0)
         {
+            return ItemOutcome::Unknown;
+        }
+        if value_has_uncertain_error_code(item) {
             return ItemOutcome::Unknown;
         }
         if has_non_empty_error(obj.get("error"))
@@ -1915,7 +1957,11 @@ mod response_parser {
 
         if let Some(is_err) = obj.get("isError") {
             match is_err.as_bool() {
-                Some(true) => return Ok(McpToolPayload::IsError),
+                Some(true) => {
+                    return Ok(McpToolPayload::IsError {
+                        uncertain: is_mcp_error_result_uncertain(obj),
+                    });
+                }
                 Some(false) => {}
                 None => return Err("MCP isError field is not a boolean"),
             }
@@ -2039,6 +2085,170 @@ mod response_parser {
             )));
         }
         Ok(())
+    }
+
+    fn reject_global_marketplace_campaign(
+        item: &Map<String, Value>,
+        context: &'static str,
+    ) -> Result<(), GuardError> {
+        if let Some(scope_val) = item.get("marketplaceScope")
+            && !scope_val.is_null()
+        {
+            let Some(scope) = scope_val.as_str() else {
+                return Err(GuardError::Upstream(format!(
+                    "{context} field 'marketplaceScope' must be a string"
+                )));
+            };
+            if scope != "SINGLE_MARKETPLACE" {
+                return Err(GuardError::Upstream(format!(
+                    "{context} unsupported marketplaceScope '{scope}' (multi-marketplace/global campaigns are denied fail-closed)"
+                )));
+            }
+        }
+        if let Some(configs_val) = item.get("marketplaceConfigurations")
+            && !configs_val.is_null()
+        {
+            let Some(arr) = configs_val.as_array() else {
+                return Err(GuardError::Upstream(format!(
+                    "{context} field 'marketplaceConfigurations' must be an array or null"
+                )));
+            };
+            if !arr.is_empty() {
+                return Err(GuardError::Upstream(format!(
+                    "{context} non-empty 'marketplaceConfigurations' is unsupported (fail-closed)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_uncertain_error_code_str(code: &str) -> bool {
+        let upper = code.trim().to_ascii_uppercase();
+        matches!(
+            upper.as_str(),
+            "INTERNAL_ERROR"
+                | "INTERNAL_SERVER_ERROR"
+                | "SERVICE_UNAVAILABLE"
+                | "GATEWAY_TIMEOUT"
+                | "BAD_GATEWAY"
+                | "REQUEST_TIMEOUT"
+                | "TIMEOUT"
+                | "UNKNOWN_ERROR"
+                | "SERVER_ERROR"
+                | "DEPENDENCY_FAILURE"
+                | "UNAVAILABLE"
+                | "408"
+        ) || (upper.len() == 3
+            && upper.starts_with('5')
+            && upper.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    fn is_uncertain_error_text(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        if let Ok(parsed) = parse_strict_unique_json(trimmed)
+            && value_has_uncertain_error_code(&parsed)
+        {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        [
+            "internal_error",
+            "internal server error",
+            "service_unavailable",
+            "service unavailable",
+            "gateway_timeout",
+            "gateway timeout",
+            "bad gateway",
+            "bad_gateway",
+            "request timeout",
+            "request_timeout",
+            "timed out",
+            "timeout",
+            "unknown_error",
+            "unknown error",
+            "500 ",
+            " 500",
+            "502 ",
+            " 502",
+            "503 ",
+            " 503",
+            "504 ",
+            " 504",
+            "408 ",
+            " 408",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+            || is_uncertain_error_code_str(trimmed)
+    }
+
+    fn value_has_uncertain_error_code(val: &Value) -> bool {
+        match val {
+            Value::Object(map) => {
+                for key in ["code", "errorCode", "errorType", "status"] {
+                    if let Some(v) = map.get(key) {
+                        if let Some(s) = v.as_str()
+                            && is_uncertain_error_code_str(s)
+                        {
+                            return true;
+                        }
+                        if let Some(n) = v.as_i64()
+                            && (n == 408 || (500..=599).contains(&n))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                for key in ["errors", "error", "campaign", "target", "adGroup"] {
+                    if let Some(nested) = map.get(key)
+                        && value_has_uncertain_error_code(nested)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            Value::Array(arr) => arr.iter().any(value_has_uncertain_error_code),
+            Value::String(s) => is_uncertain_error_code_str(s),
+            _ => false,
+        }
+    }
+
+    fn is_mcp_error_result_uncertain(obj: &Map<String, Value>) -> bool {
+        if let Some(structured) = obj.get("structuredContent")
+            && !structured.is_null()
+            && value_has_uncertain_error_code(structured)
+        {
+            return true;
+        }
+        let Some(content) = obj.get("content").and_then(Value::as_array) else {
+            return true;
+        };
+        if content.is_empty() {
+            return true;
+        }
+        let mut saw_non_empty_text = false;
+        for block in content {
+            let Some(text) = block
+                .as_object()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .and_then(|b| b.get("text"))
+                .and_then(Value::as_str)
+            else {
+                return true;
+            };
+            if text.trim().is_empty() {
+                return true;
+            }
+            saw_non_empty_text = true;
+            if is_uncertain_error_text(text) {
+                return true;
+            }
+        }
+        !saw_non_empty_text
     }
 
     fn reject_non_empty_next_token(

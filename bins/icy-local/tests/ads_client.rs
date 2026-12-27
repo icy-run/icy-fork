@@ -2587,3 +2587,169 @@ async fn amazon_schema_multistatus_207_write_parsing() {
         .unwrap();
     assert_eq!(res.outcome, UpstreamWriteOutcome::Refused);
 }
+
+#[tokio::test]
+async fn review_write_classification_and_preflight_schema_fail_closed() {
+    let dir = TempDir::new().expect("tempdir");
+    let lwa = FakeLwaServer::start(3600).await;
+    let ads_srv = FakeMcpServer::start(default_ads_tools(), Some(ACCESS_TOKEN_1.to_owned())).await;
+    let ctx_path = dir.path().join("ctx.json");
+    let cfg = build_test_config(&ads_srv.url, None, ctx_path.to_str().unwrap());
+    let ads_cfg = cfg.amazon_ads.as_ref().unwrap();
+    let url_guard = Arc::new(UrlGuard::new(UrlGuardPolicy::default()).unwrap());
+    let token_mgr = Arc::new(
+        LwaTokenManager::with_options(ads_cfg, &lwa.url, default_env(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    let client =
+        HttpAmazonAdsClient::from_config(&cfg, token_mgr, url_guard, Duration::from_secs(5))
+            .unwrap();
+
+    // 1. Multi-status INTERNAL_ERROR / SERVICE_UNAVAILABLE / GATEWAY_TIMEOUT MUST be Unknown, NOT Refused!
+    for uncertain_payload in [
+        json!({ "success": [], "error": [{ "index": 0, "errors": [{ "code": "INTERNAL_ERROR" }] }] }),
+        json!({ "success": [], "error": [{ "index": 0, "errors": [{ "code": "SERVICE_UNAVAILABLE" }] }] }),
+        json!({ "success": [], "error": [{ "index": 0, "errors": [{ "code": "GATEWAY_TIMEOUT" }] }] }),
+        json!({ "campaigns": [{ "campaignId": "camp-1", "status": "FAILED", "errorCode": "INTERNAL_ERROR" }] }),
+        // Mismatched ErrorsIndex.index != 0 MUST be Unknown, NOT Refused!
+        json!({ "success": [], "error": [{ "index": 1, "errors": [{ "code": "INVALID_BUDGET" }] }] }),
+        // Empty `{}` item in `success` or `campaigns` MUST be Unknown, NOT Succeeded!
+        json!({ "success": [{}], "error": [] }),
+        json!({ "campaigns": [{}] }),
+    ] {
+        ads_srv.push_call_reply(mcp_text_reply(uncertain_payload.clone()));
+        let res = client
+            .invoke_mcp_write(
+                "acme",
+                PROFILE_ID,
+                "campaign_management-update_campaign_budget",
+                &budget_write_args("camp-1", 30.0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.outcome,
+            UpstreamWriteOutcome::Unknown,
+            "expected Unknown for payload {uncertain_payload}, got {:?}",
+            res.outcome
+        );
+    }
+
+    // 2. MCP isError=true with 5xx/timeout/internal-error or empty content MUST be Unknown!
+    for uncertain_is_error in [
+        json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": "504 Gateway Timeout calling Amazon Ads API" }]
+        }),
+        json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": "{\"code\":\"INTERNAL_ERROR\",\"message\":\"downstream failed\"}" }]
+        }),
+        json!({
+            "isError": true,
+            "content": []
+        }),
+    ] {
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": "__RPC_ID__",
+            "result": uncertain_is_error
+        }))
+        .unwrap();
+        ads_srv.push_call_reply(ScriptedHttpReply {
+            status: StatusCode::OK,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body,
+            delay: Duration::ZERO,
+        });
+        let res = client
+            .invoke_mcp_write(
+                "acme",
+                PROFILE_ID,
+                "campaign_management-update_campaign_budget",
+                &budget_write_args("camp-1", 30.0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.outcome,
+            UpstreamWriteOutcome::Unknown,
+            "expected Unknown for uncertain MCP isError={uncertain_is_error}, got {:?}",
+            res.outcome
+        );
+    }
+
+    // 3. Preflight query_campaign MUST reject GLOBAL marketplaceScope or non-empty marketplaceConfigurations.
+    for global_camp in [
+        json!({
+            "campaigns": [{
+                "campaignId": "camp-1",
+                "marketplaceScope": "GLOBAL",
+                "budgets": [{
+                    "budgetType": "MONETARY",
+                    "recurrenceTimePeriod": "DAILY",
+                    "budgetValue": { "monetaryBudgetValue": { "monetaryBudget": { "value": 100.0 } } }
+                }]
+            }]
+        }),
+        json!({
+            "campaigns": [{
+                "campaignId": "camp-1",
+                "marketplaceScope": "SINGLE_MARKETPLACE",
+                "marketplaceConfigurations": [{ "marketplace": "US", "overrides": {} }],
+                "budgets": [{
+                    "budgetType": "MONETARY",
+                    "recurrenceTimePeriod": "DAILY",
+                    "budgetValue": { "monetaryBudgetValue": { "monetaryBudget": { "value": 100.0 } } }
+                }]
+            }]
+        }),
+    ] {
+        ads_srv.push_call_reply(mcp_text_reply(global_camp.clone()));
+        assert!(
+            client
+                .get_campaign_budget("acme", PROFILE_ID, ADVERTISER_ACCOUNT_ID, "camp-1")
+                .await
+                .is_err(),
+            "global/multi-marketplace campaign must fail closed: {global_camp}"
+        );
+    }
+
+    // 4. Preflight query_campaign bid settings MUST reject GLOBAL marketplaceScope or marketplaceConfigurations.
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "targets": [{ "targetId": "tgt-glob", "campaignId": "camp-1", "bid": { "bid": 1.0 } }]
+    })));
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "campaigns": [{
+            "campaignId": "camp-1",
+            "marketplaceScope": "GLOBAL",
+            "optimizations": { "bidSettings": { "bidStrategy": "MANUAL" } }
+        }]
+    })));
+    assert!(
+        client
+            .get_target_bid("acme", PROFILE_ID, ADVERTISER_ACCOUNT_ID, "tgt-glob")
+            .await
+            .is_err(),
+        "bid settings read for GLOBAL campaign must fail closed"
+    );
+
+    // 5. Preflight query_ad_group MUST reject non-null ad-group optimization / optimizations.
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "targets": [{ "targetId": "tgt-ag-opt", "adGroupId": "ag-opt", "targetLevel": "AD_GROUP", "bid": { "bid": 1.0 } }]
+    })));
+    ads_srv.push_call_reply(mcp_text_reply(json!({
+        "adGroups": [{
+            "adGroupId": "ag-opt",
+            "campaignId": "camp-1",
+            "optimization": { "bidStrategy": "RULE_BASED" }
+        }]
+    })));
+    assert!(
+        client
+            .get_target_bid("acme", PROFILE_ID, ADVERTISER_ACCOUNT_ID, "tgt-ag-opt")
+            .await
+            .is_err(),
+        "ad group with non-null optimization must fail closed"
+    );
+}
