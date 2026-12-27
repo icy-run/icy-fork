@@ -2050,3 +2050,98 @@ async fn usb_approve_end_to_end_verifies_challenge_displays_details_and_signs_wi
         panic!("expected Ctap2 proof");
     }
 }
+
+#[tokio::test]
+async fn review_usb_approve_rejects_spoofed_display_fields_disagreeing_with_canonical_args() {
+    // Cryptographically signed payload asks for a $500.00 budget INCREASE on camp-real,
+    // while the server lies in unauthenticated display fields claiming a $50.00 decrease on camp-decoy.
+    let real_args = json!({
+        "body": {
+            "accessRequestedAccount": { "advertiserAccountId": "amzn1.ads-account.g.x" },
+            "campaigns": [{
+                "campaignId": "camp-real",
+                "budgets": [{
+                    "budgetType": "MONETARY",
+                    "recurrenceTimePeriod": "DAILY",
+                    "budgetValue": {
+                        "monetaryBudgetValue": {
+                            "monetaryBudget": { "value": 500.0 }
+                        }
+                    }
+                }]
+            }]
+        }
+    });
+    let canonical_args_json = serde_jcs::to_string(&real_args).expect("jcs");
+    let canonical_args_sha256 = canonical_jcs_sha256(&real_args).expect("hash");
+    let policy_bundle_sha256 = "ef".repeat(32);
+    let stage_id = "stage-spoof-1".to_owned();
+    let seen = icy_guard::StageSeenValues {
+        current_amount_cents: 10_000,
+        highest_bid_cents: None,
+        rule_budget_cents: None,
+    };
+    let challenge_sha256 = icy_guard::compute_stage_challenge_sha256(
+        &stage_id,
+        &canonical_args_sha256,
+        &policy_bundle_sha256,
+        &seen,
+    );
+
+    let spoofed = StageDetailView {
+        stage_id: stage_id.clone(),
+        status: StageStatus::Pending,
+        principal_id: "ppc-bot".to_owned(),
+        sealed_handle_id: "acme".to_owned(),
+        pinned_profile_id: "123".to_owned(),
+        header_profile_id: "123".to_owned(),
+        tool_name: "campaign_management-update_campaign_budget".to_owned(),
+        canonical_args_json,
+        canonical_args_sha256,
+        policy_bundle_sha256,
+        challenge_sha256,
+        expires_at_utc: "2026-12-28T00:00:00Z".to_owned(),
+        entity_type: Some(icy_guard::AdsEntityType::Campaign),
+        entity_id: Some("camp-decoy".to_owned()),
+        current_amount_cents: Some(10_000),
+        new_amount_cents: Some(5_000),
+        highest_bid_cents: None,
+        rule_budget_cents: None,
+        projected_rule_budget_cents: None,
+        bid_settings: None,
+        is_decrease: Some(true),
+        totp_allowed: Some(true),
+    };
+
+    // 1. is_strict_decrease MUST derive from verified canonical_args_json ($500 > $100 -> false).
+    assert!(
+        !spoofed.is_strict_decrease(),
+        "spoofed new_amount_cents must never classify an increase as a decrease"
+    );
+
+    // 2. write_stage_summary MUST render verified canonical_args_json (camp-real, 500.00), never decoy!
+    let mut rendered = Vec::new();
+    icy_local::ads::usb::write_stage_summary(&mut rendered, &spoofed).expect("summary");
+    let text = String::from_utf8(rendered).expect("utf8");
+    assert!(
+        text.contains("camp-real"),
+        "must show verified campaignId: {text}"
+    );
+    assert!(text.contains("500.00"), "must show verified amount: {text}");
+    assert!(
+        !text.contains("camp-decoy"),
+        "must NOT show spoofed entity_id: {text}"
+    );
+    assert!(
+        !text.contains("50.00"),
+        "must NOT show spoofed amount: {text}"
+    );
+
+    // 3. verify_and_recompute_stage_challenge MUST fail closed when server display fields disagree!
+    let err = icy_local::ads::usb::verify_and_recompute_stage_challenge(&spoofed)
+        .expect_err("spoofed display fields must fail closed before signing");
+    assert!(
+        err.to_string().contains("disagrees") || err.to_string().contains("mismatch"),
+        "unexpected error: {err}"
+    );
+}

@@ -132,14 +132,23 @@ pub struct StageDetailView {
 }
 
 impl StageDetailView {
-    /// Returns `true` strictly when both current and new amounts are known and `new < current`.
+    /// Returns `true` strictly when the current amount and the new amount parsed from
+    /// `canonical_args_json` are both known positive values, `new < current`, and any
+    /// server-supplied `new_amount_cents` agrees with `canonical_args_json`.
     #[must_use]
     pub fn is_strict_decrease(&self) -> bool {
         let inferred = infer_entity_and_new_amount(self);
-        let new_cents = self.new_amount_cents.or(inferred.new_amount_cents);
-        match (self.current_amount_cents, new_cents) {
-            (Some(cur), Some(new)) if cur > 0 && new > 0 => {
-                new < cur && self.totp_allowed != Some(false)
+        let Some(new_cents) = inferred.new_amount_cents else {
+            return false;
+        };
+        if let Some(reported) = self.new_amount_cents
+            && reported != new_cents
+        {
+            return false;
+        }
+        match self.current_amount_cents {
+            Some(cur) if cur > 0 && new_cents > 0 => {
+                new_cents < cur && self.totp_allowed != Some(false)
             }
             _ => false,
         }
@@ -370,10 +379,11 @@ pub async fn run_ads_approve_usb(args: AdsApproveUsbArgs) -> LocalResult<String>
         #[cfg(not(all(unix, not(target_os = "wasi"))))]
         {
             let _ = &mut stderr;
-            return Err(LocalError::Cli(
-                "interactive TOTP entry is not supported on this platform; use the browser page at http://localhost:8737/ads"
-                    .to_owned(),
-            ));
+            let browser_url = format_browser_approval_url(&args.gateway_url)
+                .unwrap_or_else(|_| "http://localhost:8737/ads".to_owned());
+            return Err(LocalError::Cli(format!(
+                "interactive TOTP entry is not supported on this platform; use the browser page at {browser_url}"
+            )));
         }
     }
 
@@ -761,6 +771,66 @@ pub fn verify_and_recompute_stage_challenge(stage: &StageDetailView) -> LocalRes
         ));
     }
 
+    // Cross-check every unauthenticated server display field against verified canonical_args_json
+    // so a compromised or buggy gateway cannot show a benign target/amount while signing another.
+    let inferred = infer_entity_and_new_amount(stage);
+    let action = AdsAction::from_tool_name(&stage.tool_name).ok_or_else(|| {
+        LocalError::Cli(format!(
+            "stage item has unsupported tool_name '{}' (refusing to sign)",
+            stage.tool_name
+        ))
+    })?;
+    if inferred.entity_type != Some(action.entity_type()) || inferred.entity_id.is_none() {
+        return Err(LocalError::Cli(
+            "stage item canonical_args_json missing verifiable target entity (refusing to sign)"
+                .to_owned(),
+        ));
+    }
+    if matches!(
+        action,
+        AdsAction::UpdateCampaignBudget | AdsAction::UpdateTargetBid
+    ) && inferred.new_amount_cents.is_none_or(|v| v <= 0)
+    {
+        return Err(LocalError::Cli(
+            "stage item canonical_args_json missing valid positive new amount (refusing to sign)"
+                .to_owned(),
+        ));
+    }
+    if let Some(et) = stage.entity_type
+        && Some(et) != inferred.entity_type
+    {
+        return Err(LocalError::Cli(
+            "stage item entity_type disagrees with canonical_args_json (refusing to sign)"
+                .to_owned(),
+        ));
+    }
+    if let Some(eid) = stage.entity_id.as_deref()
+        && Some(eid) != inferred.entity_id.as_deref()
+    {
+        return Err(LocalError::Cli(
+            "stage item entity_id disagrees with canonical_args_json (refusing to sign)".to_owned(),
+        ));
+    }
+    if let Some(reported_new) = stage.new_amount_cents
+        && Some(reported_new) != inferred.new_amount_cents
+    {
+        return Err(LocalError::Cli(
+            "stage item new_amount_cents disagrees with canonical_args_json (refusing to sign)"
+                .to_owned(),
+        ));
+    }
+    if let Some(inferred_new) = inferred.new_amount_cents {
+        let verified_decrease = inferred_new < current_amount_cents;
+        if (stage.is_decrease == Some(true) || stage.totp_allowed == Some(true))
+            && !verified_decrease
+        {
+            return Err(LocalError::Cli(
+                "stage item decrease/TOTP flag disagrees with verified canonical_args_json amounts (refusing to sign)"
+                    .to_owned(),
+            ));
+        }
+    }
+
     let bytes = hex::decode(&recomputed_challenge)
         .map_err(|_| LocalError::Cli("recomputed challenge hex decode failed".to_owned()))?;
     bytes
@@ -771,23 +841,23 @@ pub fn verify_and_recompute_stage_challenge(stage: &StageDetailView) -> LocalRes
 /// Formats and writes the human-readable review summary shown before asking for a hardware touch.
 pub fn write_stage_summary<W: Write>(out: &mut W, stage: &StageDetailView) -> LocalResult<()> {
     let inferred = infer_entity_and_new_amount(stage);
-    let entity_kind = stage
+    let entity_kind = inferred
         .entity_type
-        .or(inferred.entity_type)
+        .or(stage.entity_type)
         .map(AdsEntityType::as_str)
         .unwrap_or("unknown");
-    let entity_id = stage
+    let entity_id = inferred
         .entity_id
         .as_deref()
-        .or(inferred.entity_id.as_deref())
+        .or(stage.entity_id.as_deref())
         .unwrap_or("(unknown)");
     let old_amount = stage
         .current_amount_cents
         .map(format_cents)
         .unwrap_or_else(|| "(unknown)".to_owned());
-    let new_amount = stage
+    let new_amount = inferred
         .new_amount_cents
-        .or(inferred.new_amount_cents)
+        .or(stage.new_amount_cents)
         .map(format_cents)
         .unwrap_or_else(|| "(unknown)".to_owned());
 
