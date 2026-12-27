@@ -341,15 +341,18 @@ pub fn build_router(gateway: Arc<Gateway>, config: ServerConfig) -> Router {
         Arc::new(bound)
     });
     let state = ServerState {
-        gateway,
+        gateway: Arc::clone(&gateway),
         keepalive_interval: config.keepalive_interval,
-        admin_bearer_token: config.admin_bearer_token,
+        admin_bearer_token: config.admin_bearer_token.clone(),
         freeze_needs_token: config.freeze_needs_token,
-        agents: config.agents,
+        agents: config.agents.clone(),
         non_tool_gate,
         session_tasks: Arc::new(Mutex::new(HashMap::new())),
         session_owners: Arc::new(Mutex::new(HashMap::new())),
     };
+
+    let ads_routes =
+        crate::ads::routes::ads_router(gateway, config.admin_bearer_token, config.agents);
 
     Router::new()
         .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
@@ -377,6 +380,7 @@ pub fn build_router(gateway: Arc<Gateway>, config: ServerConfig) -> Router {
         )
         .route("/admin/staged/clear", post(handle_admin_staged_clear))
         .with_state(state)
+        .merge(ads_routes)
         .layer(middleware::from_fn(origin_guard_middleware))
         .layer(TraceLayer::new_for_http())
         .layer(RequestBodyLimitLayer::new(config.max_body_bytes))
@@ -400,6 +404,10 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let local_addr = listener.local_addr()?;
+    if let Some(ads) = gateway.ads_service() {
+        let origin = crate::ads::localhost_origin_for_port(local_addr.port());
+        ads.rebind_webauthn(&origin, config.admin_bearer_token.as_deref())?;
+    }
     tracing::info!(%local_addr, "icy-local MCP HTTP/SSE gateway listening");
 
     #[cfg(unix)]
@@ -1095,11 +1103,30 @@ async fn handle_v1_action(
         }))
         .into_response(),
         // The same answer for another agent's action, so ids can't be probed.
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            axum::Json(json!({ "error": "no such held action" })),
-        )
-            .into_response(),
+        Ok(None) => {
+            if let Some(ads) = state.gateway.ads_service() {
+                match ads
+                    .get_stage_status_for_agent(&agent.agent_id, &stage_id)
+                    .await
+                {
+                    Ok(Some(view)) => return axum::Json(view).into_response(),
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to look up an Ads staged action");
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({ "error": "the staged action can't be read" })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            (
+                StatusCode::NOT_FOUND,
+                axum::Json(json!({ "error": "no such held action" })),
+            )
+                .into_response()
+        }
         Err(err) => {
             tracing::error!(error = %err, "failed to look up a held action");
             (
@@ -1580,6 +1607,10 @@ async fn handle_admin_staged_clear(
 }
 
 fn extract_unix_peer(extensions: &Extensions) -> Option<Option<UnixPeerCred>> {
+    extract_unix_peer_ext(extensions)
+}
+
+pub(crate) fn extract_unix_peer_ext(extensions: &Extensions) -> Option<Option<UnixPeerCred>> {
     extensions
         .get::<ConnectInfo<UnixConnectInfo>>()
         .map(|ConnectInfo(info)| info.peer_cred)
@@ -1603,30 +1634,46 @@ fn enforce_admin_auth(
     extensions: &Extensions,
     headers: &HeaderMap,
 ) -> Option<Response> {
-    if let Some(resp) = enforce_local_peer(extensions) {
-        return Some(resp);
-    }
+    enforce_admin_auth_parts(state.admin_bearer_token.as_deref(), extensions, headers)
+}
+
+pub(crate) fn is_admin_bearer_valid(expected: Option<&str>, headers: &HeaderMap) -> bool {
     let provided = headers
         .get(http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
-    match (&state.admin_bearer_token, provided) {
-        (Some(expected), Some(token))
-            if constant_time_eq(token.as_bytes(), expected.as_bytes()) =>
-        {
-            None
-        }
-        _ => Some(
+    matches!(
+        (expected, provided),
+        (Some(exp), Some(tok)) if constant_time_eq(tok.as_bytes(), exp.as_bytes())
+    )
+}
+
+pub(crate) fn enforce_admin_auth_parts(
+    expected_token: Option<&str>,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    if let Some(resp) = enforce_local_peer_ext(extensions) {
+        return Some(resp);
+    }
+    if is_admin_bearer_valid(expected_token, headers) {
+        None
+    } else {
+        Some(
             (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "missing or invalid admin bearer token" })),
             )
                 .into_response(),
-        ),
+        )
     }
 }
 
 fn enforce_local_peer(extensions: &Extensions) -> Option<Response> {
+    enforce_local_peer_ext(extensions)
+}
+
+pub(crate) fn enforce_local_peer_ext(extensions: &Extensions) -> Option<Response> {
     let is_loopback_tcp = matches!(
         extensions.get::<ConnectInfo<SocketAddr>>(),
         Some(ConnectInfo(addr)) if addr.ip().is_loopback()
