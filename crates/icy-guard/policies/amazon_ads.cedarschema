@@ -1,0 +1,59 @@
+entity AgentGroup;
+
+entity Agent in [AgentGroup] = {
+    pinned_profile_id: String,
+    sealed_handle_id: String,
+};
+
+entity Campaign = {
+    profile_id: String,
+    portfolio_allowed: Bool,
+    min_daily_budget_cents: Long,
+    max_daily_budget_cents: Long,
+};
+
+entity Target = {
+    profile_id: String,
+    campaign_id: String,
+    max_cpc_cents: Long,
+};
+
+action AdsWrite;
+
+action postupdate_campaign_budget in [AdsWrite] appliesTo {
+    principal: [Agent],
+    resource: [Campaign],
+    context: {
+        global_freeze: Bool,
+        header_profile_id: String,
+        current_budget_cents: Long,
+        new_budget_cents: Long,
+        delta_bps: Long,
+        rolling_24h_increase_bps: Long,
+        min_asin_days_of_supply: Long,
+        has_buy_box: Bool,
+    },
+};
+
+action postupdate_target_bid in [AdsWrite] appliesTo {
+    principal: [Agent],
+    resource: [Target],
+    context: {
+        global_freeze: Bool,
+        header_profile_id: String,
+        current_bid_cents: Long,
+        new_bid_cents: Long,
+        abs_delta_bps: Long,
+        target_updates_24h: Long,
+        lookback_14d_clicks: Long,
+    },
+};
+
+action postdelete_campaign in [AdsWrite] appliesTo {
+    principal: [Agent],
+    resource: [Campaign],
+    context: {
+        global_freeze: Bool,
+        header_profile_id: String,
+    },
+};
