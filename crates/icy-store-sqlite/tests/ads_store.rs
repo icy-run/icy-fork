@@ -3291,7 +3291,10 @@ async fn review_global_freeze_enforced_inside_begin_immediate_for_auto_and_stage
         t0,
         t0 + Duration::hours(1),
     );
-    store.insert_stage_outbox(&stage).await.expect("insert stage");
+    store
+        .insert_stage_outbox(&stage)
+        .await
+        .expect("insert stage");
     let mut staged_att = make_staged_attempt(
         "att-frozen-stage-1",
         &stage,

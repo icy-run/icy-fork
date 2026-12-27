@@ -1209,16 +1209,29 @@ mod tests {
     }
 
     #[test]
-    fn review_lowering_max_below_baseline_min_cannot_lower_effective_min_and_none_to_some_ca_hash_blocks_enrolment() {
+    fn review_lowering_max_below_baseline_min_cannot_lower_effective_min_and_none_to_some_ca_hash_blocks_enrolment()
+     {
         let mut base = sample_config();
-        base.accounts.get_mut("acme").unwrap().min_daily_budget_cents = 2_000;
-        base.accounts.get_mut("acme").unwrap().max_daily_budget_cents = 5_000;
+        base.accounts
+            .get_mut("acme")
+            .unwrap()
+            .min_daily_budget_cents = 2_000;
+        base.accounts
+            .get_mut("acme")
+            .unwrap()
+            .max_daily_budget_cents = 5_000;
         let (base_jcs, _) = canonical_config_snapshot(&base).unwrap();
 
         // Attacker edits icy.toml to set BOTH min and max to 100 cents ($1.00 < sealed $20.00 min).
         let mut cand = base.clone();
-        cand.accounts.get_mut("acme").unwrap().min_daily_budget_cents = 100;
-        cand.accounts.get_mut("acme").unwrap().max_daily_budget_cents = 100;
+        cand.accounts
+            .get_mut("acme")
+            .unwrap()
+            .min_daily_budget_cents = 100;
+        cand.accounts
+            .get_mut("acme")
+            .unwrap()
+            .max_daily_budget_cents = 100;
 
         let out = reconcile_amazon_ads_config(&base_jcs, &cand, Some("ca-1"), Some("ca-1"))
             .expect("reconcile");
