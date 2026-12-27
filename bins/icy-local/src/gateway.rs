@@ -1376,14 +1376,32 @@ impl Gateway {
 
         let ads_config_opt = bundle.config.amazon_ads.clone();
         let mut ads_opts = options.ads_options.unwrap_or_default();
+        let mut pre_reconciled_baseline = None;
         let (upstreams, pin_report) = if let Some(ads_cfg) = &ads_config_opt {
+            let governance_sealer =
+                crate::ads::changes::GovernanceSealer::from_device_key(&options.device_keypair);
+            let (effective_cfg, baseline_status) =
+                crate::ads::changes::startup_reconcile_config_baseline(
+                    &store,
+                    &governance_sealer,
+                    ads_cfg,
+                    Utc::now(),
+                )
+                .await
+                .map_err(|e| LocalError::Gateway(e.to_string()))?;
             let token_mgr = match ads_opts.lwa_token_manager.clone() {
-                Some(mgr) => mgr,
-                None => Arc::new(LwaTokenManager::new(ads_cfg, options.upstream_timeout)?),
+                Some(mgr) => Arc::new(mgr.with_effective_config(&effective_cfg)),
+                None => Arc::new(LwaTokenManager::new(
+                    &effective_cfg,
+                    options.upstream_timeout,
+                )?),
             };
             ads_opts.lwa_token_manager = Some(Arc::clone(&token_mgr));
+            pre_reconciled_baseline = Some((effective_cfg.clone(), baseline_status));
+            let mut effective_connect_config = bundle.config.clone();
+            effective_connect_config.amazon_ads = Some(effective_cfg);
             UpstreamManager::connect_all_with_ads_tokens(
-                &bundle.config,
+                &effective_connect_config,
                 Arc::clone(&url_guard),
                 &store,
                 &canon,
@@ -1497,7 +1515,7 @@ impl Gateway {
                 if receipts_outside_copy {
                     ads_opts.outside_copy_configured = true;
                 }
-                let (svc, recovery) = AdsService::start(
+                let (svc, recovery) = AdsService::start_with_pre_reconciled_baseline(
                     ads_cfg,
                     store.clone(),
                     Arc::clone(&upstreams),
@@ -1507,6 +1525,7 @@ impl Gateway {
                     icy_policy_sha256_init,
                     agent_upstream_allowlists.clone(),
                     ads_opts,
+                    pre_reconciled_baseline,
                 )
                 .await?;
                 if recovery.recovered_in_flight_attempts > 0

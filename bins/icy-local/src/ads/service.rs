@@ -873,7 +873,10 @@ pub struct AdsService {
     audit_hmac_key: AuditHmacKey,
     icy_policy_sha256: String,
     agent_upstream_allowlists: BTreeMap<String, Option<Vec<String>>>,
-    ads_client: Arc<dyn AmazonAdsClient>,
+    upstreams: Arc<UpstreamManager>,
+    has_custom_ads_client: bool,
+    ads_client: RwLock<Arc<dyn AmazonAdsClient>>,
+    has_custom_watch_client: bool,
     has_custom_retail_context: bool,
     retail_context: RwLock<Arc<dyn RetailContextSource>>,
     spend_receipt_key: SpendReceiptKeyPair,
@@ -922,6 +925,34 @@ impl AdsService {
         agent_upstream_allowlists: BTreeMap<String, Option<Vec<String>>>,
         options: AdsGatewayOptions,
     ) -> LocalResult<(Arc<Self>, AdsStartupRecoveryReport)> {
+        Self::start_with_pre_reconciled_baseline(
+            ads_config,
+            store,
+            upstreams,
+            freeze_latch,
+            device_keypair,
+            audit_hmac_key,
+            icy_policy_sha256,
+            agent_upstream_allowlists,
+            options,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_with_pre_reconciled_baseline(
+        ads_config: AmazonAdsConfig,
+        store: SqliteStore,
+        upstreams: Arc<UpstreamManager>,
+        freeze_latch: Arc<FreezeLatch>,
+        device_keypair: &DeviceKeyPair,
+        audit_hmac_key: AuditHmacKey,
+        icy_policy_sha256: String,
+        agent_upstream_allowlists: BTreeMap<String, Option<Vec<String>>>,
+        options: AdsGatewayOptions,
+        pre_reconciled_baseline: Option<(AmazonAdsConfig, ConfigBaselineStatus)>,
+    ) -> LocalResult<(Arc<Self>, AdsStartupRecoveryReport)> {
         let mut ephemeral_home = None;
         let resolved_home = match options.home_dir {
             Some(dir) => dir,
@@ -944,10 +975,17 @@ impl AdsService {
         let totp_secrets = Arc::new(TotpSecretStore::open_file(totp_path)?);
 
         let governance_sealer = GovernanceSealer::from_device_key(device_keypair);
-        let (effective_cfg, baseline_status) =
-            startup_reconcile_config_baseline(&store, &governance_sealer, &ads_config, Utc::now())
-                .await
-                .map_err(|e| LocalError::Gateway(e.to_string()))?;
+        let (effective_cfg, baseline_status) = match pre_reconciled_baseline {
+            Some(pre) => pre,
+            None => startup_reconcile_config_baseline(
+                &store,
+                &governance_sealer,
+                &ads_config,
+                Utc::now(),
+            )
+            .await
+            .map_err(|e| LocalError::Gateway(e.to_string()))?,
+        };
 
         let has_custom_trust = options.security_key_trust.is_some();
         let trust = if baseline_status.disable_new_enrolments {
@@ -994,20 +1032,22 @@ impl AdsService {
             .await,
         );
 
+        let has_custom_ads_client = options.ads_client.is_some();
         let ads_client: Arc<dyn AmazonAdsClient> = match options.ads_client {
             Some(client) => client,
             None => Arc::new(
-                HttpAmazonAdsClient::from_upstream_manager(&ads_config, Arc::clone(&upstreams))
+                HttpAmazonAdsClient::from_upstream_manager(&effective_cfg, Arc::clone(&upstreams))
                     .map_err(|e| LocalError::Gateway(e.to_string()))?,
             ),
         };
 
         let has_custom_retail_context = options.retail_context.is_some();
+        let has_custom_watch_client = options.watch_client.is_some();
 
         let watch_client: Arc<dyn AdsWatchClient> = match options.watch_client {
             Some(client) => client,
             None => Arc::new(
-                HttpAdsWatchClient::from_upstream_manager(&ads_config, upstreams)
+                HttpAdsWatchClient::from_upstream_manager(&effective_cfg, Arc::clone(&upstreams))
                     .map_err(|e| LocalError::Gateway(e.to_string()))?,
             ),
         };
@@ -1017,7 +1057,7 @@ impl AdsService {
             .watch_alert_sink
             .unwrap_or_else(|| Arc::new(IcyAlertChannels::default()));
         let outside_watcher = Arc::new(AdsOutsideWatcher::new(
-            ads_config.clone(),
+            effective_cfg.clone(),
             store.clone(),
             watch_client,
             watch_seal_key,
@@ -1056,7 +1096,10 @@ impl AdsService {
             audit_hmac_key,
             icy_policy_sha256,
             agent_upstream_allowlists,
-            ads_client,
+            upstreams,
+            has_custom_ads_client,
+            ads_client: RwLock::new(ads_client),
+            has_custom_watch_client,
             has_custom_retail_context,
             retail_context: RwLock::new(retail_context),
             spend_receipt_key,
@@ -1550,6 +1593,7 @@ impl AdsService {
 
         let state_source = self.state_source();
         let retail_ctx = self.current_retail_context();
+        let ads_client = self.current_ads_client();
         let preflight = match hydrate_preflight(
             &parsed_req,
             &principal,
@@ -1557,7 +1601,7 @@ impl AdsService {
             &header_profile_id,
             Some(session_id),
             &state_source,
-            self.ads_client.as_ref(),
+            ads_client.as_ref(),
             retail_ctx.as_ref(),
         )
         .await
@@ -1908,7 +1952,7 @@ impl AdsService {
 
         // 3. Send to Amazon Ads MCP.
         let write_result = match self
-            .ads_client
+            .current_ads_client()
             .invoke_mcp_write(
                 &principal.sealed_handle_id,
                 &header_profile_id,
@@ -2389,6 +2433,7 @@ impl AdsService {
         let limits = account_cfg.policy_limits(&latest_row.sealed_handle_id);
         let state_source = self.state_source();
         let retail_ctx = self.current_retail_context();
+        let ads_client = self.current_ads_client();
 
         // Re-read LIVE Amazon Ads value, LIVE retail context, LIVE freeze, and LIVE 24h ledger.
         // Failure here leaves the row PENDING so a retry could work once live state recovers.
@@ -2399,7 +2444,7 @@ impl AdsService {
             &latest_row.header_profile_id,
             None,
             &state_source,
-            self.ads_client.as_ref(),
+            ads_client.as_ref(),
             retail_ctx.as_ref(),
         )
         .await
@@ -2696,7 +2741,7 @@ impl AdsService {
 
         // STEP 5: Send to Amazon Ads MCP.
         let write_result = match self
-            .ads_client
+            .current_ads_client()
             .invoke_mcp_write(
                 &row.sealed_handle_id,
                 &row.header_profile_id,
@@ -3784,6 +3829,15 @@ impl AdsService {
             .map_err(AdsApiError::from_governance)
     }
 
+    fn current_ads_client(&self) -> Arc<dyn AmazonAdsClient> {
+        Arc::clone(
+            &self
+                .ads_client
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     fn apply_accepted_config_in_memory(
         &self,
         accepted_at_utc: String,
@@ -3802,6 +3856,46 @@ impl AdsService {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(next_ctx);
         }
+
+        if !self.has_custom_ads_client {
+            let next_ads_client: Arc<dyn AmazonAdsClient> = Arc::new(
+                HttpAmazonAdsClient::from_upstream_manager(
+                    &self.config,
+                    Arc::clone(&self.upstreams),
+                )
+                .map_err(|e| {
+                    AdsApiError::new(
+                        http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "ICY_ADS_CONFIG_APPLY_ERROR",
+                        e.to_string(),
+                    )
+                })?,
+            );
+            *self
+                .ads_client
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_ads_client;
+        }
+
+        let next_watch_client = if !self.has_custom_watch_client {
+            Some(Arc::new(
+                HttpAdsWatchClient::from_upstream_manager(
+                    &self.config,
+                    Arc::clone(&self.upstreams),
+                )
+                .map_err(|e| {
+                    AdsApiError::new(
+                        http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "ICY_ADS_CONFIG_APPLY_ERROR",
+                        e.to_string(),
+                    )
+                })?,
+            ) as Arc<dyn AdsWatchClient>)
+        } else {
+            None
+        };
+        self.outside_watcher
+            .update_config(self.config.clone(), next_watch_client);
 
         if !self.has_custom_trust {
             let next_trust = self

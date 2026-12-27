@@ -388,6 +388,33 @@ impl LwaTokenManager {
         })
     }
 
+    /// Returns a new [`LwaTokenManager`] reusing this manager's validated token endpoint,
+    /// HTTP client, timeout, and environment lookup, but strictly bound to the accounts in
+    /// `effective_config` (preventing unaccepted `icy.toml` edits from injecting accounts or
+    /// swapping credential env vars / upstreams).
+    #[must_use]
+    pub fn with_effective_config(&self, effective_config: &AmazonAdsConfig) -> Self {
+        let mut accounts = BTreeMap::new();
+        for (handle_id, account_cfg) in &effective_config.accounts {
+            accounts.insert(
+                handle_id.clone(),
+                Arc::new(AccountTokenSlot {
+                    sealed_handle_id: handle_id.clone(),
+                    account: account_cfg.clone(),
+                    state: Mutex::new(AccountTokenState::default()),
+                }),
+            );
+        }
+        Self {
+            token_url: self.token_url.clone(),
+            token_origin: self.token_origin.clone(),
+            http_client: self.http_client.clone(),
+            timeout: self.timeout,
+            env: Arc::clone(&self.env),
+            accounts,
+        }
+    }
+
     /// Returns a cached valid access token or refreshes via LwA (`grant_type=refresh_token`),
     /// along with its monotonic generation counter.
     pub async fn get_access_token(

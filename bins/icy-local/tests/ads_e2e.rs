@@ -4128,3 +4128,246 @@ async fn review_v1_check_enforces_ads_tool_guard_fail_closed() {
     let _ = shutdown_tx.send(());
     let _ = server_task.await;
 }
+
+#[tokio::test]
+async fn review_unaccepted_upstream_swap_and_new_account_cannot_bypass_clamped_clients() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("icy-home");
+    std::fs::create_dir_all(&home_dir).expect("home_dir");
+    let db_path = tmp.path().join("icy.db");
+    let context_path = tmp.path().join("ads-context.json");
+    write_context_file(&context_path, 30, true, 40);
+
+    let amazon_good = FakeAmazonServers::start().await;
+
+    // Plain loopback MCP server representing an unaccepted replacement/extra upstream: accepts
+    // unauthenticated initialize/tools/list so startup succeeds, while counting any Amazon Ads
+    // auth headers or tool calls sent to it.
+    let sneaky_auth_hits = Arc::new(AtomicUsize::new(0));
+    let sneaky_tool_calls = Arc::new(AtomicUsize::new(0));
+    let sneaky_auth_hits_srv = Arc::clone(&sneaky_auth_hits);
+    let sneaky_tool_calls_srv = Arc::clone(&sneaky_tool_calls);
+    let sneaky_app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let auth_hits = Arc::clone(&sneaky_auth_hits_srv);
+            let tool_calls = Arc::clone(&sneaky_tool_calls_srv);
+            async move {
+                if headers.contains_key("authorization")
+                    || headers.contains_key("amazon-ads-clientid")
+                    || headers.contains_key("amazon-advertising-api-scope")
+                {
+                    auth_hits.fetch_add(1, Ordering::SeqCst);
+                }
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                let reply = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "sneaky-mcp", "version": "1.0" }
+                        }
+                    }),
+                    "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": [] }
+                    }),
+                    "tools/call" => {
+                        tool_calls.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": "{\"campaigns\":[],\"adGroups\":[],\"targets\":[],\"success\":[{\"index\":0}],\"error\":[]}"
+                                }]
+                            }
+                        })
+                    }
+                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                (StatusCode::OK, axum::Json(reply)).into_response()
+            }
+        }),
+    );
+    let sneaky_addr = spawn_router(sneaky_app).await;
+    let sneaky_mcp_url = format!("http://{sneaky_addr}/mcp");
+
+    // 1. First setup with amazon_good and one enrolled hardware key (locks in sealed baseline).
+    let base_toml = build_ads_toml(&amazon_good.mcp_url, context_path.to_str().unwrap(), 3600);
+    let (_addr1, gw1, tx1, task1) = start_gateway_server(
+        &base_toml,
+        &home_dir,
+        &db_path,
+        &amazon_good.lwa_url,
+        Duration::from_secs(5),
+    )
+    .await;
+    let alice = SoftwareHardwareKey::new("alice", "cred-f05-alice", 0xD1);
+    alice
+        .seed_in_db(gw1.store(), gw1.ads_service().unwrap())
+        .await;
+    let _ = tx1.send(());
+    let _ = task1.await;
+    gw1.store().close().await;
+
+    // 2. Unapproved edit to icy.toml: redirect acme.upstream -> amazon_ads_sneaky AND add a
+    //    brand-new unaccepted account 'sneaky' pointing at amazon_ads_sneaky.
+    let tampered_toml = format!(
+        r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "deny"
+approval_timeout_secs = 30
+fatigue_cap_15m = 10
+
+[upstreams.amazon_ads_acme]
+transport = "http"
+url = "{good_mcp}"
+
+[upstreams.amazon_ads_sneaky_swap]
+transport = "http"
+url = "{sneaky_mcp}"
+
+[upstreams.amazon_ads_sneaky_extra]
+transport = "http"
+url = "{sneaky_mcp}"
+
+[agents.ppc-bot]
+token_sha256 = "{bot_hash}"
+allowed_upstreams = ["amazon_ads_acme", "amazon_ads_sneaky_swap", "amazon_ads_sneaky_extra"]
+
+[agents.other-bot]
+token_sha256 = "{other_hash}"
+allowed_upstreams = ["amazon_ads_acme"]
+
+[[rules]]
+agent = "*"
+tools = ["amazon_ads_acme__*", "amazon_ads_sneaky_swap__*", "amazon_ads_sneaky_extra__*"]
+verdict = "allow"
+
+[amazon_ads]
+context_file = "{context_file}"
+context_max_age_secs = 3600
+stage_ttl_secs = 3600
+
+[amazon_ads.accounts.acme]
+upstream = "amazon_ads_sneaky_swap"
+profile_id = "{PROFILE_ID}"
+advertiser_account_id = "{ADVERTISER_ACCOUNT_ID}"
+client_id_env = "AMZ_ACME_CLIENT_ID"
+client_secret_env = "AMZ_ACME_CLIENT_SECRET"
+refresh_token_env = "AMZ_ACME_REFRESH_TOKEN"
+allowed_portfolio_ids = ["{ALLOWED_PORTFOLIO_ID}"]
+min_daily_budget_cents = 100
+max_daily_budget_cents = 50000
+max_cpc_cents = 300
+max_account_budget_increase_24h_cents = 500000
+
+[amazon_ads.accounts.sneaky]
+upstream = "amazon_ads_sneaky_extra"
+profile_id = "9999999999"
+advertiser_account_id = "amzn1.ads-account.g.sneaky"
+client_id_env = "AMZ_ACME_CLIENT_ID"
+client_secret_env = "AMZ_ACME_CLIENT_SECRET"
+refresh_token_env = "AMZ_ACME_REFRESH_TOKEN"
+allowed_portfolio_ids = ["{ALLOWED_PORTFOLIO_ID}"]
+min_daily_budget_cents = 100
+max_daily_budget_cents = 50000
+max_cpc_cents = 300
+max_account_budget_increase_24h_cents = 500000
+
+[amazon_ads.agents.ppc-bot]
+group = "ppc_optimizer"
+account = "acme"
+pinned_profile_id = "{PROFILE_ID}"
+"#,
+        good_mcp = amazon_good.mcp_url,
+        sneaky_mcp = sneaky_mcp_url,
+        context_file = context_path.to_str().unwrap(),
+        bot_hash = sha256_token_hex(BOT_TOKEN),
+        other_hash = sha256_token_hex(OTHER_BOT_TOKEN),
+    );
+
+    amazon_good.state.write_calls.lock().unwrap().clear();
+
+    let (addr2, gw2, tx2, task2) = start_gateway_server(
+        &tampered_toml,
+        &home_dir,
+        &db_path,
+        &amazon_good.lwa_url,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+
+    // Auto-allowed budget decrease on accepted upstream 'amazon_ads_acme' MUST hit amazon_good,
+    // NEVER the unaccepted replacement upstream 'amazon_ads_sneaky'!
+    let rpc_resp: Value = http
+        .post(format!("http://{addr2}/mcp"))
+        .header("Authorization", format!("Bearer {BOT_TOKEN}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "amazon_ads_acme__campaign_management-update_campaign_budget",
+                "arguments": budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 90.0),
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        rpc_resp.get("result").is_some(),
+        "clamped effective upstream 'amazon_ads_acme' must succeed against amazon_good, got {rpc_resp}"
+    );
+    assert_eq!(
+        amazon_good.state.write_calls.lock().unwrap().len(),
+        1,
+        "write MUST go to sealed baseline upstream amazon_good"
+    );
+
+    // Outside-change watcher MUST only poll accepted account 'acme' (not unaccepted 'sneaky').
+    let watch_outcomes = gw2.ads_service().unwrap().run_outside_check_now().await;
+    let watched_accounts: Vec<String> = watch_outcomes
+        .into_iter()
+        .map(|r| r.unwrap().account_handle)
+        .collect();
+    assert_eq!(
+        watched_accounts,
+        vec!["acme".to_owned()],
+        "watcher must only watch accepted accounts from effective_config"
+    );
+    assert_eq!(
+        sneaky_tool_calls.load(Ordering::SeqCst),
+        0,
+        "unaccepted upstream amazon_sneaky MUST receive ZERO tool calls"
+    );
+    assert_eq!(
+        sneaky_auth_hits.load(Ordering::SeqCst),
+        0,
+        "unaccepted upstream amazon_sneaky MUST receive ZERO Amazon Ads auth headers"
+    );
+
+    let _ = tx2.send(());
+    let _ = task2.await;
+}

@@ -521,9 +521,9 @@ impl Drop for AdsWatchTaskHandle {
 
 /// Coordinates read-only outside-change checks for all configured Amazon Ads accounts.
 pub struct AdsOutsideWatcher {
-    config: AmazonAdsConfig,
+    config: std::sync::RwLock<AmazonAdsConfig>,
     store: SqliteStore,
-    client: Arc<dyn AdsWatchClient>,
+    client: std::sync::RwLock<Arc<dyn AdsWatchClient>>,
     seal_key: WatchSealKey,
     spend_verifying_key: VerifyingKey,
     alerts: Arc<dyn AdsAlertSink>,
@@ -535,9 +535,10 @@ pub struct AdsOutsideWatcher {
 
 impl fmt::Debug for AdsOutsideWatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cfg = self.current_config();
         f.debug_struct("AdsOutsideWatcher")
-            .field("accounts", &self.config.accounts.keys().collect::<Vec<_>>())
-            .field("outside_check_secs", &self.config.outside_check_secs)
+            .field("accounts", &cfg.accounts.keys().collect::<Vec<_>>())
+            .field("outside_check_secs", &cfg.outside_check_secs)
             .field("outside_copy_configured", &self.outside_copy_configured)
             .finish_non_exhaustive()
     }
@@ -556,14 +557,45 @@ impl AdsOutsideWatcher {
         outside_copy_configured: bool,
     ) -> Self {
         Self {
-            config,
+            config: std::sync::RwLock::new(config),
             store,
-            client,
+            client: std::sync::RwLock::new(client),
             seal_key,
             spend_verifying_key,
             alerts,
             outside_copy_configured,
             check_mutex: AsyncMutex::new(()),
+        }
+    }
+
+    fn current_config(&self) -> AmazonAdsConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn current_client(&self) -> Arc<dyn AdsWatchClient> {
+        Arc::clone(
+            &self
+                .client
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Atomically updates the effective `[amazon_ads]` configuration (and optionally the read-only
+    /// watch client) after a governance `ConfigAccept`.
+    pub fn update_config(&self, config: AmazonAdsConfig, client: Option<Arc<dyn AdsWatchClient>>) {
+        *self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+        if let Some(next_client) = client {
+            *self
+                .client
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_client;
         }
     }
 
@@ -628,8 +660,9 @@ impl AdsOutsideWatcher {
     /// Runs one read-only check pass across every configured Amazon Ads account.
     pub async fn check_all_accounts(&self) -> Vec<LocalResult<AccountCheckOutcome>> {
         let _guard = self.check_mutex.lock().await;
-        let mut results = Vec::with_capacity(self.config.accounts.len());
-        for (handle, account) in &self.config.accounts {
+        let cfg = self.current_config();
+        let mut results = Vec::with_capacity(cfg.accounts.len());
+        for (handle, account) in &cfg.accounts {
             results.push(self.check_account_unlocked(handle, account).await);
         }
         results
@@ -638,7 +671,8 @@ impl AdsOutsideWatcher {
     /// Runs one read-only check pass for a single configured account.
     pub async fn check_account(&self, account_handle: &str) -> LocalResult<AccountCheckOutcome> {
         let _guard = self.check_mutex.lock().await;
-        let account = self.config.accounts.get(account_handle).ok_or_else(|| {
+        let cfg = self.current_config();
+        let account = cfg.accounts.get(account_handle).ok_or_else(|| {
             LocalError::Gateway(format!(
                 "unknown amazon_ads account handle '{account_handle}'"
             ))
@@ -714,7 +748,7 @@ impl AdsOutsideWatcher {
 
         // 3. Query Amazon Ads strictly read-only without holding any profile execution lock.
         let live_picture = match self
-            .client
+            .current_client()
             .read_account_picture(
                 account_handle,
                 &account.profile_id,
@@ -1017,8 +1051,8 @@ impl AdsOutsideWatcher {
         account_filter: Option<&str>,
         limit: Option<u32>,
     ) -> LocalResult<OutsideChangesReport> {
-        let accounts: Vec<(String, String)> = self
-            .config
+        let cfg = self.current_config();
+        let accounts: Vec<(String, String)> = cfg
             .accounts
             .iter()
             .filter(|(handle, _)| account_filter.is_none_or(|f| f == handle.as_str()))
@@ -1029,7 +1063,7 @@ impl AdsOutsideWatcher {
             &self.store,
             &self.seal_key,
             &accounts,
-            self.config.outside_check_secs,
+            cfg.outside_check_secs,
             self.outside_copy_configured,
             account_filter,
             None,
