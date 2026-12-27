@@ -1010,9 +1010,7 @@ mod tests {
     }
 
     fn random_nonce_32() -> [u8; 32] {
-        let mut nonce = [0u8; 32];
-        rand::rng().fill_bytes(&mut nonce);
-        nonce
+        rand::random()
     }
 
     fn random_p256_signing_key() -> P256SigningKey {
