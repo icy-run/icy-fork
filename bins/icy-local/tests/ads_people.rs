@@ -2529,12 +2529,10 @@ pinned_profile_id = "123"
 
     #[cfg(unix)]
     let sock_path = dir.path().join("icy-ads-test.sock");
-    let mut server_cfg =
+    let server_cfg =
         ServerConfig::for_gateway(&gateway).with_admin_token(Some(TEST_ADMIN_TOKEN.to_owned()));
     #[cfg(unix)]
-    {
-        server_cfg = server_cfg.with_unix_socket_path(Some(sock_path.clone()));
-    }
+    let server_cfg = server_cfg.with_unix_socket_path(Some(sock_path.clone()));
     let (tx, rx) = oneshot::channel();
     let gw_clone = Arc::clone(&gateway);
     let server_task = tokio::spawn(async move {
