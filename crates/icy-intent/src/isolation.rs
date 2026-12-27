@@ -417,6 +417,7 @@ impl StaticToolSchema {
             slack: None,
             discord: None,
             receipts: None,
+            amazon_ads: None,
             agents: Default::default(),
             upstreams: Default::default(),
             spend_caps: None,
