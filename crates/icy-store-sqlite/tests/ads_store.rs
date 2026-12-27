@@ -2206,8 +2206,8 @@ async fn upgrade_from_0014_preserves_existing_data_and_enables_ads_store() {
         pool.close().await;
     }
 
-    // Upgrade via SqliteStore::open -> must apply 0015 and 0016 cleanly.
-    let upgraded = SqliteStore::open(&db_path).await.expect("upgrade to 0016");
+    // Upgrade via SqliteStore::open -> must apply 0015, 0016, and 0017 cleanly.
+    let upgraded = SqliteStore::open(&db_path).await.expect("upgrade to 0017");
     let versions_after: Vec<(i64, bool)> =
         sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
             .fetch_all(upgraded.pool())
@@ -2215,7 +2215,7 @@ async fn upgrade_from_0014_preserves_existing_data_and_enables_ads_store() {
             .unwrap();
     assert_eq!(
         versions_after,
-        (1..=16).map(|v| (v, true)).collect::<Vec<_>>()
+        (1..=17).map(|v| (v, true)).collect::<Vec<_>>()
     );
 
     // Pre-existing row survived untouched.

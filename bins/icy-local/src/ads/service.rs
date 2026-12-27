@@ -39,11 +39,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::ads::changes::{
-    AdsAlertSink, AdsChangeManager, AttestKeyCandidateFinishBody, AttestedKeyCandidateView,
-    CancelChangeBody, ConfigBaselineHealth, ConfigBaselineStatus, ConfirmChangeBody,
-    ConfirmedGovernanceOutcome, GovernanceChangeView, GovernanceError, GovernanceOverviewResponse,
-    GovernanceSealer, IssueChangeNonceBody, IssuedChangeNonceResponse, NoopAdsAlertSink,
-    ProposeChangeBody, startup_reconcile_config_baseline,
+    AdsAlertSink as GovernanceAdsAlertSink, AdsChangeManager, AttestKeyCandidateFinishBody,
+    AttestedKeyCandidateView, CancelChangeBody, ConfigBaselineHealth, ConfigBaselineStatus,
+    ConfirmChangeBody, ConfirmedGovernanceOutcome, GovernanceChangeView, GovernanceError,
+    GovernanceOverviewResponse, GovernanceSealer, IssueChangeNonceBody, IssuedChangeNonceResponse,
+    NoopAdsAlertSink, ProposeChangeBody, startup_reconcile_config_baseline,
 };
 use crate::ads::cli::AdsExportSource;
 use crate::ads::client::HttpAmazonAdsClient;
@@ -70,6 +70,11 @@ use crate::ads::totp::{
     TOTP_SECRETS_FILENAME, TotpError, TotpReplayStore, TotpSecretStore, TotpVerifier,
 };
 use crate::ads::usb::{IssuedAdsNonceResponse, StageDetailView};
+use crate::ads::watch::{
+    AccountCheckOutcome, AdsAlertSink as WatchAdsAlertSink, AdsOutsideWatcher, AdsWatchTaskHandle,
+    IcyAlertChannels, OutsideChangesReport, WatchSealKey,
+};
+use crate::ads::watch_client::{AdsWatchClient, HttpAdsWatchClient};
 use crate::error::{LocalError, LocalResult};
 use crate::freeze::FreezeLatch;
 use crate::keys::{DeviceKeyPair, SpendReceiptKeyPair};
@@ -463,7 +468,19 @@ pub struct AdsGatewayOptions {
     /// Optional pre-loaded hardware attestation trust configuration (overrides config file load).
     pub security_key_trust: Option<SecurityKeyTrustConfig>,
     /// Optional alert sink (Slack/Telegram/Discord) notified when a 24-hour governance wait starts.
-    pub alert_sink: Option<Arc<dyn AdsAlertSink>>,
+    pub alert_sink: Option<Arc<dyn GovernanceAdsAlertSink>>,
+    /// Optional custom read-only [`AdsWatchClient`] override for outside-change checks.
+    pub watch_client: Option<Arc<dyn AdsWatchClient>>,
+    /// Optional custom alert sink for outside-change notifications (defaults to icy's Slack/Telegram/Discord channels).
+    pub watch_alert_sink: Option<Arc<dyn WatchAdsAlertSink>>,
+    /// Whether `[receipts]` private GitHub outside copy is configured.
+    pub outside_copy_configured: bool,
+    /// Optional notifier waking the background GitHub copy loop when a new spend receipt commits.
+    pub spend_receipt_notify: Option<Arc<tokio::sync::Notify>>,
+    /// Optional initial delay before the first automatic background outside-change check.
+    pub outside_check_initial_delay: Option<std::time::Duration>,
+    /// Optional override for the periodic outside-change check interval (primarily for tests).
+    pub outside_check_interval_override: Option<std::time::Duration>,
 }
 
 impl fmt::Debug for AdsGatewayOptions {
@@ -843,6 +860,10 @@ pub struct AdsService {
     policy_manager: Arc<AdsPolicyManager>,
     changes: Arc<AdsChangeManager>,
     profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    outside_watcher: Arc<AdsOutsideWatcher>,
+    spend_receipt_notify: Option<Arc<tokio::sync::Notify>>,
+    outside_check_initial_delay: Option<std::time::Duration>,
+    outside_check_interval_override: Option<std::time::Duration>,
     _ephemeral_home: Option<tempfile::TempDir>,
 }
 
@@ -949,12 +970,35 @@ impl AdsService {
         let ads_client: Arc<dyn AmazonAdsClient> = match options.ads_client {
             Some(client) => client,
             None => Arc::new(
-                HttpAmazonAdsClient::from_upstream_manager(&ads_config, upstreams)
+                HttpAmazonAdsClient::from_upstream_manager(&ads_config, Arc::clone(&upstreams))
                     .map_err(|e| LocalError::Gateway(e.to_string()))?,
             ),
         };
 
         let has_custom_retail_context = options.retail_context.is_some();
+
+        let watch_client: Arc<dyn AdsWatchClient> = match options.watch_client {
+            Some(client) => client,
+            None => Arc::new(
+                HttpAdsWatchClient::from_upstream_manager(&ads_config, upstreams)
+                    .map_err(|e| LocalError::Gateway(e.to_string()))?,
+            ),
+        };
+
+        let watch_seal_key = WatchSealKey::from_device_key(device_keypair);
+        let watch_alert_sink: Arc<dyn WatchAdsAlertSink> = options
+            .watch_alert_sink
+            .unwrap_or_else(|| Arc::new(IcyAlertChannels::default()));
+        let outside_watcher = Arc::new(AdsOutsideWatcher::new(
+            ads_config.clone(),
+            store.clone(),
+            watch_client,
+            watch_seal_key,
+            spend_receipt_key.verifying_key(),
+            watch_alert_sink,
+            options.outside_copy_configured,
+        ));
+
         let retail_context: Arc<dyn RetailContextSource> = match options.retail_context {
             Some(source) => source,
             None => Arc::new(
@@ -963,7 +1007,7 @@ impl AdsService {
             ),
         };
 
-        let alert_sink: Arc<dyn AdsAlertSink> = options
+        let governance_alert_sink: Arc<dyn GovernanceAdsAlertSink> = options
             .alert_sink
             .unwrap_or_else(|| Arc::new(NoopAdsAlertSink));
         let changes = Arc::new(AdsChangeManager::new(
@@ -972,7 +1016,7 @@ impl AdsService {
             seal_key.clone(),
             Arc::clone(&policy_verifier),
             Arc::clone(&policy_manager),
-            alert_sink,
+            governance_alert_sink,
         ));
 
         let service = Arc::new(Self {
@@ -999,6 +1043,10 @@ impl AdsService {
             policy_manager,
             changes,
             profile_locks: Mutex::new(HashMap::new()),
+            outside_watcher,
+            spend_receipt_notify: options.spend_receipt_notify,
+            outside_check_initial_delay: options.outside_check_initial_delay,
+            outside_check_interval_override: options.outside_check_interval_override,
             _ephemeral_home: ephemeral_home,
         });
 
@@ -1154,6 +1202,51 @@ impl AdsService {
         self.policy_manager.current_bundle()
     }
 
+    /// Returns the read-only outside-change watcher for this service.
+    #[must_use]
+    pub fn outside_watcher(&self) -> &Arc<AdsOutsideWatcher> {
+        &self.outside_watcher
+    }
+
+    /// Returns whether `[receipts]` private GitHub outside copy is configured.
+    #[must_use]
+    pub fn outside_copy_configured(&self) -> bool {
+        self.outside_watcher.outside_copy_configured()
+    }
+
+    /// Spawns the periodic background outside-change watch task (never holds profile locks).
+    #[must_use]
+    pub fn spawn_outside_watcher(&self) -> AdsWatchTaskHandle {
+        let interval = self
+            .outside_check_interval_override
+            .unwrap_or_else(|| std::time::Duration::from_secs(self.config.outside_check_secs));
+        let initial_delay = self.outside_check_initial_delay.unwrap_or(interval);
+        self.outside_watcher.spawn(initial_delay, interval)
+    }
+
+    /// Triggers an immediate read-only outside-change check across all configured accounts.
+    pub async fn run_outside_check_now(&self) -> Vec<LocalResult<AccountCheckOutcome>> {
+        self.outside_watcher.check_all_accounts().await
+    }
+
+    /// Returns the outside-change status and findings report for `GET /v1/ads/outside-changes`.
+    pub async fn outside_changes_report(
+        &self,
+        account_filter: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<OutsideChangesReport, AdsApiError> {
+        self.outside_watcher
+            .report(account_filter, limit)
+            .await
+            .map_err(AdsApiError::from_local)
+    }
+
+    fn notify_spend_receipt(&self) {
+        if let Some(notify) = &self.spend_receipt_notify {
+            notify.notify_one();
+        }
+    }
+
     /// Returns the per-pinned-profile async serialization lock.
     fn profile_lock(&self, pinned_profile_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self
@@ -1289,6 +1382,7 @@ impl AdsService {
                     },
                 )
                 .await?;
+            self.notify_spend_receipt();
 
             tracing::warn!(
                 attempt_id = %attempt_id_for_log,
@@ -1886,12 +1980,15 @@ impl AdsService {
             .await;
 
         match finalized {
-            Ok(done) => GuardedWriteOutcome::AutoExecuted {
-                write_result,
-                signed_receipt: Some(Box::new(done.signed_receipt)),
-                matched_ids,
-                canonical_args_sha256: canonical_args_sha256_bytes,
-            },
+            Ok(done) => {
+                self.notify_spend_receipt();
+                GuardedWriteOutcome::AutoExecuted {
+                    write_result,
+                    signed_receipt: Some(Box::new(done.signed_receipt)),
+                    matched_ids,
+                    canonical_args_sha256: canonical_args_sha256_bytes,
+                }
+            }
             Err(err) => {
                 tracing::error!(attempt_id = %attempt_id, error = %err, "failed to finalize automatic Ads attempt with receipt");
                 GuardedWriteOutcome::Denied {
@@ -2668,6 +2765,7 @@ impl AdsService {
             )
             .await
             .map_err(AdsApiError::from_local)?;
+        self.notify_spend_receipt();
 
         match write_result.outcome {
             UpstreamWriteOutcome::Succeeded => {

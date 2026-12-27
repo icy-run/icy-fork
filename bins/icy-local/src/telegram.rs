@@ -250,6 +250,30 @@ impl TelegramChannel {
         .map_err(|e| LocalError::Gateway(format!("could not ask on Telegram; failing closed: {e}")))
     }
 
+    /// Sends a one-way plain-text operational alert (no `parse_mode`, link previews disabled) to
+    /// the configured Telegram chat.
+    pub(crate) async fn send_alert(&self, message: &str) -> LocalResult<()> {
+        let safe = visible(message);
+        let text = if safe.chars().count() <= 3800 {
+            safe
+        } else {
+            let shown: String = safe.chars().take(3800).collect();
+            format!(
+                "{shown}\n[cut: {} more characters not shown]",
+                safe.chars().count() - 3800
+            )
+        };
+        let body = json!({
+            "chat_id": self.chat_id,
+            "text": text,
+            "link_preview_options": { "is_disabled": true },
+        });
+        self.call("sendMessage", &body, REQUEST_TIMEOUT)
+            .await
+            .map(drop)
+            .map_err(|e| LocalError::Gateway(format!("could not send alert on Telegram: {e}")))
+    }
+
     /// Applies a `callback_query`. `None` if it is not a button on one of icy's questions.
     fn apply_tap(&self, approvals: &ApprovalController, query: &Value) -> Option<Tap> {
         let message = &query["message"];

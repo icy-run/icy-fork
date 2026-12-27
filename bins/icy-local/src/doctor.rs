@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use icy_config::compile_and_verify_file;
+use icy_config::{IcyConfig, compile_and_verify_file, parse_config};
 use icy_store_sqlite::SqliteStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -160,9 +160,10 @@ pub async fn run_doctor_audit(opts: &DoctorOptions) -> LocalResult<DoctorReport>
     // 3. Remaining runtime health checks.
     let key_check = check_device_key_permissions(&opts.key_dir);
     let sandbox_check = check_os_confinement();
-    let (config_check, cloud_url) = check_config_and_symcc(&opts.config_path).await;
+    let (config_check, cloud_url, parsed_config) = check_config_and_symcc(&opts.config_path).await;
     let cloud_check =
         check_cloud_reachability(cloud_url.as_deref(), opts.probe_cloud_network).await;
+    let outside_copy_check = check_receipts_outside_copy(parsed_config.as_ref());
 
     let checks = vec![
         key_check,
@@ -170,6 +171,7 @@ pub async fn run_doctor_audit(opts: &DoctorOptions) -> LocalResult<DoctorReport>
         sandbox_check,
         config_check,
         cloud_check,
+        outside_copy_check,
     ];
 
     let mut summary = DoctorSummary::default();
@@ -834,7 +836,9 @@ fn check_os_confinement() -> HealthCheckResult {
     }
 }
 
-async fn check_config_and_symcc(config_path: &Path) -> (HealthCheckResult, Option<String>) {
+async fn check_config_and_symcc(
+    config_path: &Path,
+) -> (HealthCheckResult, Option<String>, Option<IcyConfig>) {
     if !config_path.exists() {
         return (
             HealthCheckResult {
@@ -845,6 +849,7 @@ async fn check_config_and_symcc(config_path: &Path) -> (HealthCheckResult, Optio
                     "Run `icy init` to generate a fail-closed starter icy.toml".to_owned(),
                 ),
             },
+            None,
             None,
         );
     }
@@ -872,23 +877,96 @@ async fn check_config_and_symcc(config_path: &Path) -> (HealthCheckResult, Optio
                     fix_hint: None,
                 },
                 cloud_url,
+                Some(bundle.config),
             )
         }
-        Err(err) => (
-            HealthCheckResult {
-                name: "policy_symcc_floor_parity".to_owned(),
-                status: CheckStatus::Fail,
-                detail: format!(
-                    "{} failed validation or SymCC π_0 floor proof: {err}",
-                    config_path.display()
-                ),
-                fix_hint: Some(
-                    "Fix icy.toml schema/floor violation and ensure `cvc5` is installed on PATH"
-                        .to_owned(),
-                ),
-            },
-            None,
-        ),
+        Err(err) => {
+            let fallback_cfg = fs::read_to_string(config_path)
+                .ok()
+                .and_then(|raw| parse_config(&raw).ok());
+            (
+                HealthCheckResult {
+                    name: "policy_symcc_floor_parity".to_owned(),
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "{} failed validation or SymCC π_0 floor proof: {err}",
+                        config_path.display()
+                    ),
+                    fix_hint: Some(
+                        "Fix icy.toml schema/floor violation and ensure `cvc5` is installed on PATH"
+                            .to_owned(),
+                    ),
+                },
+                None,
+                fallback_cfg,
+            )
+        }
+    }
+}
+
+fn check_receipts_outside_copy(config: Option<&IcyConfig>) -> HealthCheckResult {
+    let Some(cfg) = config else {
+        return HealthCheckResult {
+            name: "receipts_outside_copy".to_owned(),
+            status: CheckStatus::Warn,
+            detail: "no outside copy of receipts is set up (icy.toml missing or unreadable)"
+                .to_owned(),
+            fix_hint: Some(
+                "Configure [receipts] in icy.toml to mirror receipt heads to a private GitHub repository"
+                    .to_owned(),
+            ),
+        };
+    };
+
+    let has_ads = cfg.amazon_ads.is_some();
+    let Some(receipts) = &cfg.receipts else {
+        let detail = if has_ads {
+            "no outside copy of receipts or Amazon Ads spend receipts is set up ([receipts] is not configured)"
+        } else {
+            "no outside copy of receipts is set up ([receipts] is not configured)"
+        };
+        return HealthCheckResult {
+            name: "receipts_outside_copy".to_owned(),
+            status: CheckStatus::Warn,
+            detail: detail.to_owned(),
+            fix_hint: Some(
+                "Configure [receipts] in icy.toml with a private GitHub repository and token_env"
+                    .to_owned(),
+            ),
+        };
+    };
+
+    let token_set = std::env::var(&receipts.token_env)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if token_set {
+        let scope = if has_ads {
+            "receipts and Amazon Ads spend receipts"
+        } else {
+            "receipts"
+        };
+        HealthCheckResult {
+            name: "receipts_outside_copy".to_owned(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "outside copy configured for {} ({scope}; {} is set)",
+                receipts.github_repo, receipts.token_env
+            ),
+            fix_hint: None,
+        }
+    } else {
+        HealthCheckResult {
+            name: "receipts_outside_copy".to_owned(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "outside copy is configured for {} but environment variable {} is not set",
+                receipts.github_repo, receipts.token_env
+            ),
+            fix_hint: Some(format!(
+                "Export {} with a GitHub token that can write only to private repo {}",
+                receipts.token_env, receipts.github_repo
+            )),
+        }
     }
 }
 

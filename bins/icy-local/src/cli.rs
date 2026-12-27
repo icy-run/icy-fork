@@ -522,6 +522,8 @@ pub enum AdsCommand {
     ExportApproverKeys(crate::ads::cli::ExportApproverKeysArgs),
     /// Approve a staged Amazon Ads change using a USB FIDO2 security key (or print browser guidance).
     Approve(crate::ads::usb::AdsApproveUsbArgs),
+    /// Inspect Amazon Ads changes made outside icy, last full check times, and watch seals.
+    OutsideChanges(crate::ads::cli::OutsideChangesArgs),
 }
 
 /// Ordinal head selector accepted by `icy ml status` and `icy auditd`.
@@ -1335,7 +1337,7 @@ async fn execute_ads_command(command: AdsCommand) -> LocalResult<String> {
     let fido2_verifier = icy_guard::fido2::HardwareFido2Verifier;
     match command {
         AdsCommand::VerifyReceipts(args) => {
-            crate::ads::cli::run_verify_receipts(&args, &fido2_verifier)
+            crate::ads::cli::run_verify_receipts_async(&args, &fido2_verifier, None).await
         }
         AdsCommand::PublicKey(args) => crate::ads::cli::run_public_key(&args),
         AdsCommand::ExportReceipts(args) => {
@@ -1355,6 +1357,7 @@ async fn execute_ads_command(command: AdsCommand) -> LocalResult<String> {
             out
         }
         AdsCommand::Approve(args) => crate::ads::usb::run_ads_approve_usb(args).await,
+        AdsCommand::OutsideChanges(args) => crate::ads::cli::run_outside_changes(&args).await,
     }
 }
 
@@ -1635,12 +1638,19 @@ pub async fn run_up(
     let freeze_latch = Arc::new(FreezeLatch::with_state_file(freeze_path)?);
     let audit_hmac_key = load_or_generate_audit_hmac_key(&home_dir)?;
 
-    let (store, mut receipts) = crate::receipts::start(
+    let spend_receipt_key = if bundle.config.amazon_ads.is_some() {
+        Some(crate::keys::SpendReceiptKeyPair::load_or_generate(&home_dir)?.0)
+    } else {
+        None
+    };
+
+    let (store, mut receipts) = crate::receipts::start_with_spend_key(
         store,
         &device_keypair,
         &freeze_latch,
         bundle.config.receipts.as_ref(),
         crate::receipt_record::ReceiptRecord::new(&home_dir, db_path)?,
+        spend_receipt_key.as_ref().map(|kp| kp.key_id()),
     )
     .await?;
 
@@ -1697,8 +1707,12 @@ pub async fn run_up(
             .map(str::to_owned);
         options = options.with_ads_options(crate::ads::AdsGatewayOptions {
             home_dir: Some(home_dir.clone()),
+            spend_receipt_key,
             webauthn_origin: crate::ads::localhost_origin_from_listen_addr(&listen_addr),
             admin_token: active_admin,
+            outside_copy_configured: bundle.config.receipts.is_some(),
+            spend_receipt_notify: Some(receipts.spend_receipt_notifier()),
+            outside_check_initial_delay: Some(Duration::from_secs(5)),
             ..crate::ads::AdsGatewayOptions::default()
         });
     }

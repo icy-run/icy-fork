@@ -7,29 +7,43 @@
 //! - `icy ads export-approver-keys [--db icy.db] [--out F] [--active-only]`
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, File};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::{Args, Subcommand};
+use icy_config::parse_config;
 use icy_guard::contracts::{
     Fido2AssertionVerifier, Fido2CredentialRecord, PacketVerificationReport, PacketVerifyExit,
-    SpendReceiptRow,
+    SignedSpendReceipt, SpendReceiptRow,
 };
 use icy_guard::packet::{
     PacketVerifyOptions, approver_keys_map_from_records, format_approver_keys_json,
     format_receipts_ndjson, format_verification_report, parse_approver_keys_json,
     verify_packet_file,
 };
-use icy_guard::spend_receipt::{decode_verifying_key_b64url, receipt_from_row};
+use icy_guard::spend_receipt::{
+    decode_verifying_key_b64url, receipt_from_row, spend_receipt_key_id,
+};
+use icy_store_sqlite::SqliteStore;
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::ads::watch::{
+    DEFAULT_OUTSIDE_CHANGES_LIMIT, OutsideChangesReport, WatchSealKey,
+    build_outside_changes_report, format_outside_changes_report,
+};
 use crate::error::{LocalError, LocalResult};
 use crate::keys::{
-    SPEND_RECEIPT_KEY_FILENAME, SpendReceiptKeyPair, create_private_file, default_icy_home_dir,
+    DeviceKeyPair, SPEND_RECEIPT_KEY_FILENAME, SpendReceiptKeyPair, create_private_file,
+    default_icy_home_dir, load_admin_token,
 };
+use crate::receipts::{
+    SpendReceiptCopyHead, fetch_spend_copy_heads_from_config, spend_receipt_profile_hash,
+};
+use crate::upstream::is_explicit_loopback_upstream_url;
 
 /// Receipt- and key-related subcommands under `icy ads`.
 #[derive(Debug, Clone, Subcommand)]
@@ -70,6 +84,45 @@ pub struct VerifyReceiptsArgs {
     /// Optional expected final `payload_sha256` head hash (detects receipts cut off the end).
     #[arg(long)]
     pub expect_head: Option<String>,
+    /// Compare each profile chain in the packet against the private GitHub outside copy configured
+    /// under `[receipts]` in `--config` to detect receipts cut off the end.
+    #[arg(long)]
+    pub check_copy: bool,
+    /// Path to `icy.toml` holding `[receipts]` when `--check-copy` is passed.
+    #[arg(long, default_value = "icy.toml")]
+    pub config: PathBuf,
+}
+
+/// Arguments for `icy ads outside-changes`.
+#[derive(Debug, Clone, Args)]
+pub struct OutsideChangesArgs {
+    /// Path to local SQLite database (opened strictly read-only when `--gateway-url` is omitted).
+    #[arg(long, default_value = "icy.db")]
+    pub db: PathBuf,
+    /// Path to `icy.toml` (used to show configured accounts and outside-copy status offline).
+    #[arg(long, default_value = "icy.toml")]
+    pub config: PathBuf,
+    /// Directory holding `device.key.pem` (for verifying external seals) and `admin.token`.
+    #[arg(long)]
+    pub key_dir: Option<PathBuf>,
+    /// Optional filter to one account `sealed_handle_id`.
+    #[arg(long)]
+    pub account: Option<String>,
+    /// Optional filter to one Amazon Ads `profile_id`.
+    #[arg(long)]
+    pub profile_id: Option<String>,
+    /// Maximum number of outside-change findings to display.
+    #[arg(long, default_value_t = DEFAULT_OUTSIDE_CHANGES_LIMIT)]
+    pub limit: u32,
+    /// Optional running loopback gateway URL to query `GET /v1/ads/outside-changes` live.
+    #[arg(long)]
+    pub gateway_url: Option<String>,
+    /// Admin password when calling `--gateway-url`. If unset, `~/.icy/admin.token` is used.
+    #[arg(long, env = "ICY_ADMIN_TOKEN")]
+    pub admin_token: Option<String>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments for `icy ads export-receipts`.
@@ -143,7 +196,9 @@ pub async fn execute_ads_receipt_command(
     export_source: Option<&dyn AdsExportSource>,
 ) -> LocalResult<String> {
     match command {
-        AdsReceiptCommand::VerifyReceipts(args) => run_verify_receipts(&args, fido2_verifier),
+        AdsReceiptCommand::VerifyReceipts(args) => {
+            run_verify_receipts_async(&args, fido2_verifier, None).await
+        }
         AdsReceiptCommand::PublicKey(args) => run_public_key(&args),
         AdsReceiptCommand::ExportReceipts(args) => {
             let source = export_source.ok_or_else(|| {
@@ -213,6 +268,12 @@ pub fn run_verify_receipts(
     args: &VerifyReceiptsArgs,
     fido2_verifier: &dyn Fido2AssertionVerifier,
 ) -> LocalResult<String> {
+    if args.check_copy {
+        return Err(LocalError::Exit {
+            code: PacketVerifyExit::Failed.exit_code(),
+            stderr: "FAILED: --check-copy requires async execution".to_owned(),
+        });
+    }
     let report = verify_receipts_report(args, fido2_verifier)?;
     let text = format_verification_report(&report, args.expect_head.is_some());
 
@@ -225,6 +286,306 @@ pub fn run_verify_receipts(
             stderr: text,
         }),
     }
+}
+
+/// Runs `icy ads verify-receipts`, including optional `--check-copy` verification against the
+/// private GitHub outside copy configured in `[receipts]`.
+pub async fn run_verify_receipts_async(
+    args: &VerifyReceiptsArgs,
+    fido2_verifier: &dyn Fido2AssertionVerifier,
+    github_api_override: Option<&str>,
+) -> LocalResult<String> {
+    if !args.check_copy {
+        return run_verify_receipts(args, fido2_verifier);
+    }
+
+    let report = verify_receipts_report(args, fido2_verifier)?;
+    let verifying_key =
+        decode_verifying_key_b64url(args.pubkey_b64url.trim()).map_err(|err| LocalError::Exit {
+            code: PacketVerifyExit::Failed.exit_code(),
+            stderr: format!("FAILED: invalid --pubkey-b64url: {err}"),
+        })?;
+    let key_id = spend_receipt_key_id(&verifying_key);
+
+    let outside_heads =
+        fetch_spend_copy_heads_from_config(&args.config, &key_id, github_api_override)
+            .await
+            .map_err(|err| LocalError::Exit {
+                code: PacketVerifyExit::Failed.exit_code(),
+                stderr: format!("FAILED: could not read outside copy: {err}"),
+            })?;
+
+    verify_receipts_with_copy_heads(args, &report, &key_id, &outside_heads)
+}
+
+/// Compares an already-verified packet report against fetched outside-copy spend-receipt heads
+/// (`--check-copy`), failing with exit `1` if any profile chain is missing its copied end or
+/// diverges from the outside copy.
+pub fn verify_receipts_with_copy_heads(
+    args: &VerifyReceiptsArgs,
+    report: &PacketVerificationReport,
+    key_id: &str,
+    outside_heads: &[SpendReceiptCopyHead],
+) -> LocalResult<String> {
+    let packet_chains =
+        read_packet_profile_hashes(&args.packet).map_err(|err| LocalError::Exit {
+            code: PacketVerifyExit::Failed.exit_code(),
+            stderr: format!("FAILED: could not read receipt packet for outside-copy check: {err}"),
+        })?;
+
+    let mut outside_by_profile: BTreeMap<&str, Vec<&SpendReceiptCopyHead>> = BTreeMap::new();
+    for head in outside_heads {
+        if head.key_id == key_id {
+            outside_by_profile
+                .entry(&head.profile_hash)
+                .or_default()
+                .push(head);
+        }
+    }
+
+    let mut copy_notes = Vec::new();
+    let mut all_profiles_covered = !packet_chains.is_empty();
+
+    for (profile_id, chain) in &packet_chains {
+        let profile_hash = spend_receipt_profile_hash(profile_id);
+        let mut heads = outside_by_profile
+            .get(profile_hash.as_str())
+            .cloned()
+            .unwrap_or_default();
+        heads.sort_by_key(|h| h.seq);
+
+        if heads.is_empty() {
+            all_profiles_covered = false;
+            copy_notes.push(format!(
+                "Outside copy: no spend receipts copied yet for profile {profile_id} (hash {}); \
+                 receipts cut off the end cannot be detected.",
+                &profile_hash[..16]
+            ));
+            continue;
+        }
+
+        let newest = heads.last().expect("non-empty outside heads");
+        let packet_head = chain.hashes.last().map(String::as_str).unwrap_or("");
+        if !chain.hashes.iter().any(|h| h == &newest.hash) {
+            return Err(LocalError::Exit {
+                code: PacketVerifyExit::Failed.exit_code(),
+                stderr: format!(
+                    "FAILED: profile {profile_id} (hash {profile_hash}) is missing the end: \
+                     outside copy has receipt {} ({}) which is absent from the packet (packet ends at {packet_head}).",
+                    newest.seq, newest.hash
+                ),
+            });
+        }
+
+        let mut last_matched_pos: Option<usize> = None;
+        for head in &heads {
+            let pos = chain.hashes.iter().position(|h| h == &head.hash);
+            match pos {
+                Some(idx) => {
+                    if let Some(prev_idx) = last_matched_pos
+                        && idx < prev_idx
+                    {
+                        return Err(LocalError::Exit {
+                            code: PacketVerifyExit::Failed.exit_code(),
+                            stderr: format!(
+                                "FAILED: profile {profile_id} (hash {profile_hash}) receipt {} ({}) \
+                                 appears out of order relative to the outside copy.",
+                                head.seq, head.hash
+                            ),
+                        });
+                    }
+                    last_matched_pos = Some(idx);
+                }
+                None => {
+                    // For a full packet starting at genesis (or any head after an already-matched
+                    // mid-chain receipt), every copied hash must appear in the packet.
+                    if !chain.started_mid_chain || last_matched_pos.is_some() {
+                        return Err(LocalError::Exit {
+                            code: PacketVerifyExit::Failed.exit_code(),
+                            stderr: format!(
+                                "FAILED: profile {profile_id} (hash {profile_hash}) diverges from \
+                                 outside copy: receipt {} ({}) is missing from the packet.",
+                                head.seq, head.hash
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        copy_notes.push(format!(
+            "Outside copy verified: profile {profile_id} (hash {}) reaches receipt {} ({}).",
+            &profile_hash[..16],
+            newest.seq,
+            newest.hash
+        ));
+    }
+
+    let base_text =
+        format_verification_report(report, args.expect_head.is_some() || all_profiles_covered);
+    let mut out_lines: Vec<String> = Vec::new();
+    let base_lines: Vec<&str> = base_text.lines().collect();
+    if let Some((last, init)) = base_lines.split_last() {
+        out_lines.extend(init.iter().map(|s| (*s).to_owned()));
+        out_lines.extend(copy_notes);
+        out_lines.push((*last).to_owned());
+    } else {
+        out_lines.extend(copy_notes);
+    }
+    let text = out_lines.join("\n");
+
+    match report.exit {
+        PacketVerifyExit::Verified => Ok(text),
+        PacketVerifyExit::HardwareUnchecked | PacketVerifyExit::Failed => Err(LocalError::Exit {
+            code: report.exit.exit_code(),
+            stderr: text,
+        }),
+    }
+}
+
+struct PacketProfileChain {
+    started_mid_chain: bool,
+    hashes: Vec<String>,
+}
+
+fn read_packet_profile_hashes(path: &Path) -> LocalResult<BTreeMap<String, PacketProfileChain>> {
+    let reader = BufReader::new(File::open(path)?);
+    let mut chains: BTreeMap<String, PacketProfileChain> = BTreeMap::new();
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let receipt: SignedSpendReceipt = serde_json::from_str(&line)?;
+        let profile = receipt.payload.actor.pinned_profile_id;
+        let entry = chains.entry(profile).or_insert_with(|| PacketProfileChain {
+            started_mid_chain: receipt.payload.prev_receipt_sha256.is_some(),
+            hashes: Vec::new(),
+        });
+        entry.hashes.push(receipt.signature.payload_sha256);
+    }
+    Ok(chains)
+}
+
+/// Runs `icy ads outside-changes` either offline against a read-only SQLite DB (verifying external
+/// HMAC seals via `--key-dir`) or live against a loopback gateway's `GET /v1/ads/outside-changes`.
+pub async fn run_outside_changes(args: &OutsideChangesArgs) -> LocalResult<String> {
+    let report = if let Some(gateway_url) = &args.gateway_url {
+        if !is_explicit_loopback_upstream_url(gateway_url)? {
+            return Err(LocalError::Cli(format!(
+                "refusing to send admin request to non-loopback gateway_url '{gateway_url}'"
+            )));
+        }
+        let mut endpoint = url::Url::parse(gateway_url)?;
+        endpoint.set_path("/v1/ads/outside-changes");
+        {
+            let mut pairs = endpoint.query_pairs_mut();
+            pairs.clear();
+            if let Some(acct) = &args.account {
+                pairs.append_pair("account", acct);
+            }
+            if let Some(profile) = &args.profile_id {
+                pairs.append_pair("profile_id", profile);
+            }
+            pairs.append_pair("limit", &args.limit.to_string());
+        }
+        endpoint.set_fragment(None);
+
+        let token = match args.admin_token.as_deref().filter(|t| !t.trim().is_empty()) {
+            Some(tok) => Some(tok.to_owned()),
+            None => load_admin_token(&args.key_dir.clone().unwrap_or_else(default_icy_home_dir))?,
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let mut req = client.get(endpoint.as_str());
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            return Err(LocalError::Cli(format!(
+                "gateway returned HTTP {status}: {body}"
+            )));
+        }
+        serde_json::from_str::<OutsideChangesReport>(&body)?
+    } else {
+        if !args.db.is_file() {
+            return Err(LocalError::Cli(format!(
+                "there is no database at {}",
+                args.db.display()
+            )));
+        }
+        let key_dir = args.key_dir.clone().unwrap_or_else(default_icy_home_dir);
+        let device = DeviceKeyPair::load_from_dir(&key_dir)?;
+        let seal_key = WatchSealKey::from_device_key(&device);
+
+        let (configured_accounts, outside_check_secs, outside_copy_configured) =
+            match fs::read_to_string(&args.config) {
+                Ok(raw) => match parse_config(&raw) {
+                    Ok(cfg) => {
+                        let accts = cfg
+                            .amazon_ads
+                            .as_ref()
+                            .map(|ads| {
+                                ads.accounts
+                                    .iter()
+                                    .map(|(h, a)| (h.clone(), a.profile_id.clone()))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        let interval = cfg
+                            .amazon_ads
+                            .as_ref()
+                            .map_or(0, |ads| ads.outside_check_secs);
+                        (accts, interval, cfg.receipts.is_some())
+                    }
+                    Err(_) => (Vec::new(), 0, false),
+                },
+                Err(_) => (Vec::new(), 0, false),
+            };
+
+        let store = SqliteStore::open_readonly(&args.db).await?;
+        let res = build_outside_changes_report(
+            &store,
+            &seal_key,
+            &configured_accounts,
+            outside_check_secs,
+            outside_copy_configured,
+            args.account.as_deref(),
+            args.profile_id.as_deref(),
+            Some(args.limit),
+        )
+        .await;
+        store.close().await;
+        res?
+    };
+
+    let output = if args.json {
+        serde_json::to_string_pretty(&report)?
+    } else {
+        format_outside_changes_report(&report)
+    };
+
+    if report.tampered_rows > 0 {
+        if args.json {
+            println!("{output}");
+            return Err(LocalError::Exit {
+                code: 1,
+                stderr: String::new(),
+            });
+        }
+        return Err(LocalError::Exit {
+            code: 1,
+            stderr: output,
+        });
+    }
+
+    Ok(output)
 }
 
 /// Runs `icy ads public-key`. Never exposes private key material.
@@ -905,6 +1266,8 @@ mod tests {
                 approver_keys: Some(keys_all_path),
                 profile_id: Some("prof-1".to_owned()),
                 expect_head: Some(r3.signature.payload_sha256.clone()),
+                check_copy: false,
+                config: PathBuf::from("icy.toml"),
             },
             &verifier,
         )
@@ -923,6 +1286,8 @@ mod tests {
                 approver_keys: Some(keys_active_path),
                 profile_id: Some("prof-1".to_owned()),
                 expect_head: None,
+                check_copy: false,
+                config: PathBuf::from("icy.toml"),
             },
             &verifier,
         )
@@ -950,6 +1315,8 @@ mod tests {
                 approver_keys: None,
                 profile_id: None,
                 expect_head: None,
+                check_copy: false,
+                config: PathBuf::from("icy.toml"),
             },
             &verifier,
         )
@@ -1039,6 +1406,8 @@ mod tests {
                 approver_keys: None,
                 profile_id: Some("prof-9".to_owned()),
                 expect_head: Some(r2.signature.payload_sha256.clone()),
+                check_copy: false,
+                config: PathBuf::from("icy.toml"),
             },
             &verifier,
         )
@@ -1061,6 +1430,8 @@ mod tests {
                 approver_keys: None,
                 profile_id: None,
                 expect_head: None,
+                check_copy: false,
+                config: PathBuf::from("icy.toml"),
             },
             &verifier,
         )
@@ -1092,6 +1463,8 @@ mod tests {
                 approver_keys: None,
                 profile_id: None,
                 expect_head: None,
+                check_copy: false,
+                config: PathBuf::from("icy.toml"),
             },
             &verifier,
         )

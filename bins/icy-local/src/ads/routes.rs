@@ -22,6 +22,8 @@
 //! - `POST /v1/ads/changes`                   — propose a key/policy/config governance change (Proof #1)
 //! - `POST /v1/ads/changes/{change_id}/confirm` — co-sign or confirm after 24h wait (Proof #2)
 //! - `POST /v1/ads/changes/{change_id}/cancel`  — cancel pending change (enrolled hardware key or admin password)
+//! - `GET  /v1/ads/outside-changes`           — outside-change watch status, findings, and outside-copy notice (admin password)
+//! - `POST /v1/ads/outside-changes/check`     — trigger an immediate read-only outside-change check (admin password)
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -84,6 +86,17 @@ struct ListChangesQuery {
     limit: Option<u32>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutsideChangesQuery {
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
 /// Enforces Item H on `/ads` and all `/v1/ads/*` routes: any TCP request (`ConnectInfo<SocketAddr>`)
 /// must present a single `Host` header equal to `localhost:<port>`, `127.0.0.1:<port>`, or
 /// `[::1]:<port>` matching the listener's bound port. Unix domain socket requests are unaffected.
@@ -108,7 +121,6 @@ async fn ads_tcp_host_guard_middleware(
     }
     next.run(req).await
 }
-
 /// Builds the Axum router slice for `/ads` and `/v1/ads/*`, merged into [`crate::server::build_router`].
 ///
 /// Inherits the outer router's `origin_guard_middleware`, `RequestBodyLimitLayer`, `TimeoutLayer`,
@@ -173,6 +185,11 @@ pub(crate) fn ads_router(
         .route(
             "/v1/ads/changes/{change_id}/cancel",
             post(handle_cancel_change),
+        )
+        .route("/v1/ads/outside-changes", get(handle_outside_changes))
+        .route(
+            "/v1/ads/outside-changes/check",
+            post(handle_trigger_outside_check),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -250,11 +267,31 @@ async fn handle_ads_page(
     if let Some(resp) = enforce_local_peer_ext(&extensions) {
         return resp;
     }
-    if require_ads_service(&state).is_err() {
-        return (StatusCode::NOT_FOUND, "amazon_ads guard is not enabled").into_response();
-    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(_) => {
+            return (StatusCode::NOT_FOUND, "amazon_ads guard is not enabled").into_response();
+        }
+    };
     let host_header = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    approval_page_response(host_header, "/ads")
+    let resp = approval_page_response(host_header, "/ads");
+    if resp.status() != StatusCode::OK || ads.outside_copy_configured() {
+        return resp;
+    }
+
+    // Surface the missing outside-copy warning directly in the rendered HTML when [receipts] is off.
+    let (mut parts, body) = resp.into_parts();
+    match axum::body::to_bytes(body, 256 * 1024).await {
+        Ok(bytes) => {
+            let html = String::from_utf8_lossy(&bytes).replace(
+                "id=\"outside-copy-warning\" class=\"warn hidden\"",
+                "id=\"outside-copy-warning\" class=\"warn\"",
+            );
+            parts.headers.remove(header::CONTENT_LENGTH);
+            Response::from_parts(parts, axum::body::Body::from(html))
+        }
+        Err(_) => Response::from_parts(parts, axum::body::Body::empty()),
+    }
 }
 
 async fn handle_list_stages(
@@ -913,6 +950,57 @@ async fn handle_cancel_change(
             })),
         )
             .into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_outside_changes(
+    State(state): State<AdsRouteState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Query(query): Query<OutsideChangesQuery>,
+) -> Response {
+    if let Some(resp) =
+        enforce_admin_auth_parts(state.admin_bearer_token.as_deref(), &extensions, &headers)
+    {
+        return resp;
+    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(resp) => return resp,
+    };
+    match ads
+        .outside_changes_report(query.account.as_deref(), query.limit)
+        .await
+    {
+        Ok(mut report) => {
+            if let Some(profile) = query.profile_id.as_deref() {
+                report.accounts.retain(|a| a.profile_id == profile);
+                report.findings.retain(|f| f.profile_id == profile);
+            }
+            (StatusCode::OK, Json(report)).into_response()
+        }
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_trigger_outside_check(
+    State(state): State<AdsRouteState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) =
+        enforce_admin_auth_parts(state.admin_bearer_token.as_deref(), &extensions, &headers)
+    {
+        return resp;
+    }
+    let ads = match require_ads_service(&state) {
+        Ok(ads) => ads,
+        Err(resp) => return resp,
+    };
+    let _ = ads.run_outside_check_now().await;
+    match ads.outside_changes_report(None, None).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(err) => api_error_response(err),
     }
 }

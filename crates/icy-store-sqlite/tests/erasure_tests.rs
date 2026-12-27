@@ -809,8 +809,8 @@ async fn upgrade_from_020_or_021_with_0013_and_0014_applies_0012_and_preserves_a
             .expect("post-upgrade migrations");
     assert_eq!(
         migs_after,
-        (1..=16).map(|v| (v, true)).collect::<Vec<_>>(),
-        "all 16 migrations including 0012, 0015, and 0016 must be recorded as successful"
+        (1..=17).map(|v| (v, true)).collect::<Vec<_>>(),
+        "all 17 migrations including 0012, 0015, 0016, and 0017 must be recorded as successful"
     );
 
     let erasure_objects: Vec<(String, String)> = sqlx::query_as(

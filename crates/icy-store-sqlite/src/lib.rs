@@ -14,6 +14,7 @@
 
 pub mod ads;
 pub mod ads_changes;
+pub mod ads_watch;
 mod audit;
 mod canary;
 mod codec;
