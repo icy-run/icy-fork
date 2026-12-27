@@ -17,22 +17,27 @@
 mod stdio;
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use http::{HeaderMap, StatusCode};
 use icy_canon::{
     CanonError, FsConfinement, Ring0Canonicalizer, ToolDefinition, UrlGuard,
-    build_safe_http_client, hex_encode_32,
+    build_safe_http_client, hex_encode_32, parse_strict_unique_json,
 };
 use icy_config::{IcyConfig, UpstreamConfig, UpstreamTransport};
+use icy_guard::sha256_hex;
 use icy_store_sqlite::{PinStatus, SqliteStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock as AsyncRwLock;
 use url::{Host, Url};
 
+use crate::ads::token::LwaTokenManager;
 use crate::error::{LocalError, LocalResult};
 use crate::upstream::stdio::StdioUpstreamClient;
 
@@ -111,11 +116,156 @@ pub struct PinRefreshReport {
     pub digests: BTreeMap<String, String>,
 }
 
+/// Exact HTTP origin `(scheme, normalized_host, effective_port)` to which upstream
+/// auth headers are strictly pinned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinnedOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl PinnedOrigin {
+    /// Parses `raw_url` and extracts its canonical pinned origin, rejecting userinfo,
+    /// non-HTTP(S) schemes, missing hosts, or illegal characters.
+    pub(crate) fn parse_url(raw_url: &str) -> LocalResult<(Url, Self)> {
+        if raw_url.is_empty()
+            || raw_url.contains('\\')
+            || raw_url.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(LocalError::Gateway(
+                "upstream URL contains illegal characters".to_owned(),
+            ));
+        }
+        let parsed = Url::parse(raw_url)?;
+        let origin = Self::from_url(&parsed)?;
+        Ok((parsed, origin))
+    }
+
+    /// Extracts the canonical pinned origin from a parsed [`Url`].
+    pub(crate) fn from_url(url: &Url) -> LocalResult<Self> {
+        let scheme = url.scheme().to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return Err(LocalError::Gateway(format!(
+                "upstream URL must use http:// or https://, got '{scheme}'"
+            )));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(LocalError::Gateway(
+                "upstream URL must not contain userinfo".to_owned(),
+            ));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| LocalError::Gateway("upstream URL missing host".to_owned()))?
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host.is_empty() {
+            return Err(LocalError::Gateway(
+                "upstream URL has empty host".to_owned(),
+            ));
+        }
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| LocalError::Gateway("upstream URL missing port".to_owned()))?;
+        Ok(Self { scheme, host, port })
+    }
+
+    /// Returns `true` iff `url` matches this origin's exact scheme, host, and port and carries
+    /// no embedded credentials.
+    #[must_use]
+    pub(crate) fn matches_url(&self, url: &Url) -> bool {
+        Self::from_url(url).is_ok_and(|other| other == *self)
+    }
+}
+
+impl fmt::Display for PinnedOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}://{}:{}", self.scheme, self.host, self.port)
+    }
+}
+
+/// Secret-safe per-request HTTP headers produced by an [`UpstreamHeaderProvider`].
+pub struct ProvidedHeaders {
+    /// Headers to attach to the outbound request.
+    pub headers: HeaderMap,
+    /// Optional token generation used to coordinate single-flight refresh on HTTP 401.
+    pub generation: Option<u64>,
+}
+
+impl fmt::Debug for ProvidedHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.keys().map(|k| k.as_str()).collect();
+        f.debug_struct("ProvidedHeaders")
+            .field("header_names", &names)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+/// Supplies host-pinned HTTP headers for an HTTP MCP upstream.
+///
+/// Configuration can only enable this through `[amazon_ads]`; non-Amazon HTTP upstreams
+/// never have a provider attached.
+#[async_trait]
+pub trait UpstreamHeaderProvider: Send + Sync + fmt::Debug {
+    /// Returns the headers to attach to a request targeting `target_url`. Implementations
+    /// MUST fail closed if `target_url` does not match their pinned origin.
+    async fn headers_for_request(&self, target_url: &Url) -> LocalResult<ProvidedHeaders>;
+
+    /// Called after the pinned upstream returns HTTP 401 Unauthorized. Returns `Ok(true)` if
+    /// credentials were refreshed and the request should be retried once.
+    async fn on_unauthorized(&self, failed_generation: Option<u64>) -> LocalResult<bool>;
+}
+
+/// Raw HTTP response captured from a single MCP JSON-RPC `POST` request.
+#[derive(Clone, Debug)]
+pub struct RawHttpMcpResponse {
+    /// HTTP status code received from the upstream endpoint.
+    pub http_status: u16,
+    /// Upstream request ID header if present and free of control characters.
+    pub request_id: Option<String>,
+    /// Lowercase `Content-Type` header value (empty if absent).
+    pub content_type: String,
+    /// Exact raw response body bytes (capped at `MAX_RESPONSE_BYTES`).
+    pub raw_body: Vec<u8>,
+    /// JSON-RPC request ID sent in the request envelope.
+    pub jsonrpc_id: i64,
+}
+
+/// Low-level transport outcome when an HTTP MCP request fails before yielding a full response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawHttpMcpError {
+    /// The request definitely never reached the upstream (connect refused, origin mismatch,
+    /// or pre-send token/header failure).
+    NotSent {
+        /// Secret-free failure summary.
+        summary: String,
+    },
+    /// The upstream attempted an HTTP redirect which was refused without following.
+    RedirectBlocked {
+        /// Secret-free failure summary.
+        summary: String,
+    },
+    /// The request was sent or failed mid-flight (timeout, broken pipe, body read error,
+    /// or oversized body): the upstream may have applied the change.
+    Uncertain {
+        /// HTTP status code if response headers were received before failure.
+        http_status: Option<u16>,
+        /// Upstream request ID header if response headers were received before failure.
+        request_id: Option<String>,
+        /// Secret-free failure summary.
+        summary: String,
+    },
+}
+
 #[derive(Debug)]
-struct HttpUpstreamClient {
+pub(crate) struct HttpUpstreamClient {
     upstream: String,
-    endpoint_url: String,
+    endpoint_url: Url,
+    pinned_origin: PinnedOrigin,
     client: reqwest::Client,
+    header_provider: Option<Arc<dyn UpstreamHeaderProvider>>,
     session_id: AsyncRwLock<Option<String>>,
     next_id: AtomicI64,
     timeout: Duration,
@@ -127,18 +277,45 @@ impl HttpUpstreamClient {
         raw_url: &str,
         url_guard: &Arc<UrlGuard>,
         timeout: Duration,
+        header_provider: Option<Arc<dyn UpstreamHeaderProvider>>,
     ) -> LocalResult<Self> {
+        let (endpoint_url, pinned_origin) = PinnedOrigin::parse_url(raw_url)?;
         let client = build_upstream_http_client(upstream, raw_url, url_guard, timeout).await?;
         let http_client = Self {
             upstream: upstream.to_owned(),
-            endpoint_url: raw_url.to_owned(),
+            endpoint_url,
+            pinned_origin,
             client,
+            header_provider,
             session_id: AsyncRwLock::new(None),
             next_id: AtomicI64::new(1),
             timeout,
         };
         http_client.initialize().await?;
         Ok(http_client)
+    }
+
+    /// Constructs a redirect-disabled, origin-pinned HTTP MCP client without performing
+    /// DNS resolution or MCP `initialize` at construction time.
+    pub(crate) fn new_uninitialized(
+        upstream: &str,
+        raw_url: &str,
+        url_guard: &Arc<UrlGuard>,
+        timeout: Duration,
+        header_provider: Option<Arc<dyn UpstreamHeaderProvider>>,
+    ) -> LocalResult<Self> {
+        let (endpoint_url, pinned_origin) = PinnedOrigin::parse_url(raw_url)?;
+        let client = build_upstream_http_client_sync(upstream, raw_url, url_guard, timeout)?;
+        Ok(Self {
+            upstream: upstream.to_owned(),
+            endpoint_url,
+            pinned_origin,
+            client,
+            header_provider,
+            session_id: AsyncRwLock::new(None),
+            next_id: AtomicI64::new(1),
+            timeout,
+        })
     }
 
     async fn initialize(&self) -> LocalResult<()> {
@@ -156,114 +333,283 @@ impl HttpUpstreamClient {
         Ok(())
     }
 
+    async fn attach_pinned_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::RequestBuilder, Option<u64>), RawHttpMcpError> {
+        let Some(provider) = &self.header_provider else {
+            return Ok((req, None));
+        };
+        if !self.pinned_origin.matches_url(&self.endpoint_url) {
+            return Err(RawHttpMcpError::NotSent {
+                summary: format!(
+                    "refused to send upstream headers outside pinned origin {}",
+                    self.pinned_origin
+                ),
+            });
+        }
+        let provided = provider
+            .headers_for_request(&self.endpoint_url)
+            .await
+            .map_err(|err| RawHttpMcpError::NotSent {
+                summary: err.to_string(),
+            })?;
+        for (name, value) in &provided.headers {
+            req = req.header(name, value);
+        }
+        Ok((req, provided.generation))
+    }
+
     async fn send_notification(&self, method: &str, params: Value) -> LocalResult<()> {
         let payload = json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
         });
-        let mut req = self
-            .client
-            .post(&self.endpoint_url)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(http::header::ACCEPT, "application/json, text/event-stream")
-            .timeout(self.timeout)
-            .json(&payload);
 
-        if let Some(sid) = self.session_id.read().await.as_deref() {
-            req = req.header("Mcp-Session-Id", sid);
+        for attempt in 0..=1 {
+            let mut req = self
+                .client
+                .post(self.endpoint_url.clone())
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::ACCEPT, "application/json, text/event-stream")
+                .timeout(self.timeout)
+                .json(&payload);
+
+            if let Some(sid) = self.session_id.read().await.as_deref() {
+                req = req.header("Mcp-Session-Id", sid);
+            }
+
+            let (req, generation) = self.attach_pinned_headers(req).await.map_err(|err| {
+                let message = match err {
+                    RawHttpMcpError::NotSent { summary }
+                    | RawHttpMcpError::RedirectBlocked { summary }
+                    | RawHttpMcpError::Uncertain { summary, .. } => summary,
+                };
+                LocalError::UpstreamRejected {
+                    upstream: self.upstream.clone(),
+                    message,
+                }
+            })?;
+
+            let resp = req.send().await.map_err(|e| {
+                let message = if self.header_provider.is_some() {
+                    format!(
+                        "HTTP notification '{method}' failed ({})",
+                        classify_reqwest_error_kind(&e)
+                    )
+                } else {
+                    format!("HTTP notification '{method}' failed: {e}")
+                };
+                LocalError::Upstream {
+                    upstream: self.upstream.clone(),
+                    message,
+                }
+            })?;
+
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED
+                && attempt == 0
+                && let Some(provider) = &self.header_provider
+                && provider.on_unauthorized(generation).await.unwrap_or(false)
+            {
+                continue;
+            }
+
+            if !status.is_success() {
+                return Err(LocalError::Upstream {
+                    upstream: self.upstream.clone(),
+                    message: format!("HTTP notification '{method}' returned status {status}"),
+                });
+            }
+            return Ok(());
         }
 
-        let resp = req.send().await.map_err(|e| LocalError::Upstream {
+        Err(LocalError::Upstream {
             upstream: self.upstream.clone(),
-            message: format!("HTTP notification '{method}' failed: {e}"),
-        })?;
-        if !resp.status().is_success() {
-            return Err(LocalError::Upstream {
-                upstream: self.upstream.clone(),
-                message: format!(
-                    "HTTP notification '{method}' returned status {}",
-                    resp.status()
-                ),
+            message: format!("HTTP notification '{method}' failed after auth refresh"),
+        })
+    }
+
+    /// Sends one MCP JSON-RPC 2.0 request over HTTP, returning exact HTTP status, request ID,
+    /// raw body bytes, and secret-free transport failure classification. Retries at most once
+    /// on HTTP 401 when a header provider refreshes credentials.
+    pub(crate) async fn send_jsonrpc_raw(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<RawHttpMcpResponse, RawHttpMcpError> {
+        for attempt in 0..=1 {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            });
+
+            let mut req = self
+                .client
+                .post(self.endpoint_url.clone())
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::ACCEPT, "application/json, text/event-stream")
+                .timeout(self.timeout)
+                .json(&payload);
+
+            if let Some(sid) = self.session_id.read().await.as_deref() {
+                req = req.header("Mcp-Session-Id", sid);
+            }
+
+            let (req, generation) = self.attach_pinned_headers(req).await?;
+
+            let mut resp = req.send().await.map_err(|e| {
+                if e.is_redirect() {
+                    RawHttpMcpError::RedirectBlocked {
+                        summary: format!("HTTP request '{method}' redirect blocked"),
+                    }
+                } else if e.is_connect() {
+                    RawHttpMcpError::NotSent {
+                        summary: format!("HTTP request '{method}' connect failed"),
+                    }
+                } else if e.is_timeout() {
+                    RawHttpMcpError::Uncertain {
+                        http_status: None,
+                        request_id: None,
+                        summary: format!("HTTP request '{method}' timed out"),
+                    }
+                } else {
+                    RawHttpMcpError::Uncertain {
+                        http_status: None,
+                        request_id: None,
+                        summary: format!(
+                            "HTTP request '{method}' failed ({})",
+                            classify_reqwest_error_kind(&e)
+                        ),
+                    }
+                }
+            })?;
+
+            if let Some(sid_hdr) = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                && !sid_hdr.trim().is_empty()
+            {
+                *self.session_id.write().await = Some(sid_hdr.to_owned());
+            }
+
+            let status = resp.status();
+            let request_id = extract_request_id(resp.headers());
+            let content_type = resp
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            // Read in chunks and stop at the ceiling, whatever Content-Length claims.
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|_| RawHttpMcpError::Uncertain {
+                http_status: Some(status.as_u16()),
+                request_id: request_id.clone(),
+                summary: format!("failed to read HTTP response body for '{method}'"),
+            })? {
+                if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                    return Err(RawHttpMcpError::Uncertain {
+                        http_status: Some(status.as_u16()),
+                        request_id,
+                        summary: format!(
+                            "response to '{method}' is over {MAX_RESPONSE_BYTES} bytes"
+                        ),
+                    });
+                }
+                body.extend_from_slice(&chunk);
+            }
+
+            if status == StatusCode::UNAUTHORIZED
+                && attempt == 0
+                && let Some(provider) = &self.header_provider
+            {
+                match provider.on_unauthorized(generation).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            upstream = %self.upstream,
+                            error = %err,
+                            "auth refresh after HTTP 401 failed"
+                        );
+                    }
+                }
+            }
+
+            return Ok(RawHttpMcpResponse {
+                http_status: status.as_u16(),
+                request_id,
+                content_type,
+                raw_body: body,
+                jsonrpc_id: id,
             });
         }
-        Ok(())
+
+        Err(RawHttpMcpError::Uncertain {
+            http_status: None,
+            request_id: None,
+            summary: format!("HTTP request '{method}' exhausted auth retry"),
+        })
     }
 
     async fn send_request(&self, method: &str, params: Value) -> LocalResult<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-
-        let mut req = self
-            .client
-            .post(&self.endpoint_url)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(http::header::ACCEPT, "application/json, text/event-stream")
-            .timeout(self.timeout)
-            .json(&payload);
-
-        if let Some(sid) = self.session_id.read().await.as_deref() {
-            req = req.header("Mcp-Session-Id", sid);
-        }
-
-        let mut resp = req.send().await.map_err(|e| {
+        let raw = self.send_jsonrpc_raw(method, params).await.map_err(|err| {
             let upstream = self.upstream.clone();
-            let message = format!("HTTP request '{method}' failed: {e}");
-            // No connection means nothing was sent.
-            if e.is_connect() {
-                LocalError::UpstreamRejected { upstream, message }
-            } else {
-                LocalError::Upstream { upstream, message }
+            match err {
+                RawHttpMcpError::NotSent { summary }
+                | RawHttpMcpError::RedirectBlocked { summary } => LocalError::UpstreamRejected {
+                    upstream,
+                    message: summary,
+                },
+                RawHttpMcpError::Uncertain { summary, .. } => LocalError::Upstream {
+                    upstream,
+                    message: summary,
+                },
             }
         })?;
 
-        if let Some(sid_hdr) = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            && !sid_hdr.trim().is_empty()
-        {
-            *self.session_id.write().await = Some(sid_hdr.to_owned());
-        }
-
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        // Read in chunks and stop at the ceiling, whatever Content-Length claims.
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| LocalError::Upstream {
-            upstream: self.upstream.clone(),
-            message: format!("failed to read HTTP response body for '{method}': {e}"),
-        })? {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(LocalError::Upstream {
-                    upstream: self.upstream.clone(),
-                    message: format!("response to '{method}' is over {MAX_RESPONSE_BYTES} bytes"),
-                });
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let body_text = String::from_utf8_lossy(&body).into_owned();
+        let status = StatusCode::from_u16(raw.http_status).unwrap_or(StatusCode::BAD_GATEWAY);
+        let redact_body = self.header_provider.is_some();
 
         if !status.is_success() {
+            let message = if redact_body {
+                let body_sha = sha256_hex(&raw.raw_body);
+                match &raw.request_id {
+                    Some(req_id) => format!(
+                        "HTTP upstream returned {status} for '{method}' (request_id={req_id}, response_sha256={body_sha})"
+                    ),
+                    None => format!(
+                        "HTTP upstream returned {status} for '{method}' (response_sha256={body_sha})"
+                    ),
+                }
+            } else {
+                let body_text = String::from_utf8_lossy(&raw.raw_body);
+                format!("HTTP upstream returned {status} for '{method}': {body_text}")
+            };
             return Err(LocalError::Upstream {
                 upstream: self.upstream.clone(),
-                message: format!("HTTP upstream returned {status} for '{method}': {body_text}"),
+                message,
             });
         }
 
-        let parsed: Value = if content_type.contains("text/event-stream") {
-            parse_sse_jsonrpc_response(&self.upstream, &body_text, id)?
+        let body_text = String::from_utf8_lossy(&raw.raw_body);
+        let parsed: Value = if raw.content_type.contains("text/event-stream") {
+            parse_sse_jsonrpc_response(&self.upstream, &body_text, raw.jsonrpc_id)?
+        } else if redact_body {
+            parse_strict_unique_json(&body_text).map_err(|_| LocalError::Upstream {
+                upstream: self.upstream.clone(),
+                message: format!(
+                    "invalid JSON-RPC response from HTTP upstream (response_sha256={})",
+                    sha256_hex(&raw.raw_body)
+                ),
+            })?
         } else {
             serde_json::from_str(&body_text).map_err(|e| LocalError::Upstream {
                 upstream: self.upstream.clone(),
@@ -271,15 +617,49 @@ impl HttpUpstreamClient {
             })?
         };
 
-        if parsed.get("id").and_then(Value::as_i64) != Some(id) {
+        if parsed.get("id").and_then(Value::as_i64) != Some(raw.jsonrpc_id) {
             return Err(LocalError::Upstream {
                 upstream: self.upstream.clone(),
                 message: format!("mismatched JSON-RPC response id for '{method}'"),
             });
         }
 
-        extract_jsonrpc_result(&self.upstream, method, parsed)
+        extract_jsonrpc_result_inner(&self.upstream, method, parsed, redact_body)
     }
+}
+
+fn classify_reqwest_error_kind(err: &reqwest::Error) -> &'static str {
+    if err.is_redirect() {
+        "redirect"
+    } else if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connect"
+    } else if err.is_body() {
+        "body"
+    } else if err.is_decode() {
+        "decode"
+    } else {
+        "transport"
+    }
+}
+
+fn extract_request_id(headers: &HeaderMap) -> Option<String> {
+    for name in [
+        "x-amzn-requestid",
+        "x-amz-request-id",
+        "amazon-advertising-api-request-id",
+        "x-request-id",
+    ] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 256 && !trimmed.chars().any(char::is_control)
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Returns `true` ONLY when `raw_url` explicitly addresses a canonical literal loopback host
@@ -337,7 +717,7 @@ pub(crate) fn is_explicit_loopback_upstream_url(raw_url: &str) -> LocalResult<bo
     })
 }
 
-async fn build_upstream_http_client(
+fn build_upstream_http_client_sync(
     upstream: &str,
     raw_url: &str,
     url_guard: &Arc<UrlGuard>,
@@ -357,6 +737,21 @@ async fn build_upstream_http_client(
         return Ok(client);
     }
 
+    let _norm = url_guard.validate_url_syntax_and_policy(raw_url)?;
+    let client = build_safe_http_client(Arc::clone(url_guard), MAX_EXTERNAL_REDIRECTS)?;
+    Ok(client)
+}
+
+async fn build_upstream_http_client(
+    upstream: &str,
+    raw_url: &str,
+    url_guard: &Arc<UrlGuard>,
+    timeout: Duration,
+) -> LocalResult<reqwest::Client> {
+    if is_explicit_loopback_upstream_url(raw_url)? {
+        return build_upstream_http_client_sync(upstream, raw_url, url_guard, timeout);
+    }
+
     // External HTTP MCP upstream: strictly enforce Ring-0 URL normalization, Mozilla PSL,
     // connect-time IP/CIDR filtering and IP pinning. Redirects are refused.
     let _canonical = url_guard.validate_and_resolve(raw_url).await?;
@@ -367,7 +762,7 @@ async fn build_upstream_http_client(
 #[derive(Debug)]
 enum UpstreamClient {
     Stdio(Box<StdioUpstreamClient>),
-    Http(HttpUpstreamClient),
+    Http(Box<HttpUpstreamClient>),
 }
 
 impl UpstreamClient {
@@ -420,10 +815,56 @@ impl UpstreamManager {
         canon: &Ring0Canonicalizer,
         timeout: Duration,
     ) -> LocalResult<(Self, PinSyncReport)> {
+        Self::connect_all_with_ads_tokens(config, url_guard, store, canon, timeout, None).await
+    }
+
+    /// Connects to every configured upstream, attaching host-pinned Amazon Ads headers ONLY to
+    /// HTTP upstreams bound by `[amazon_ads.accounts.*]`.
+    ///
+    /// When `config.amazon_ads` is `None`, `ads_tokens` is ignored and zero custom headers are
+    /// ever attached to any upstream.
+    pub async fn connect_all_with_ads_tokens(
+        config: &IcyConfig,
+        url_guard: Arc<UrlGuard>,
+        store: &SqliteStore,
+        canon: &Ring0Canonicalizer,
+        timeout: Duration,
+        ads_tokens: Option<Arc<LwaTokenManager>>,
+    ) -> LocalResult<(Self, PinSyncReport)> {
+        let token_manager = match &config.amazon_ads {
+            Some(ads_cfg) => match ads_tokens {
+                Some(mgr) => Some(mgr),
+                None => Some(Arc::new(LwaTokenManager::new(ads_cfg, timeout)?)),
+            },
+            // Config can only cause upstream headers through [amazon_ads].
+            None => None,
+        };
+
         let mut endpoints = BTreeMap::new();
 
         for (name, upstream_cfg) in &config.upstreams {
-            let endpoint = connect_single_upstream(name, upstream_cfg, &url_guard, timeout).await?;
+            let header_provider = match (&config.amazon_ads, &token_manager) {
+                (Some(ads_cfg), Some(mgr)) if upstream_cfg.transport == UpstreamTransport::Http => {
+                    if let Some((sealed_handle_id, _)) = ads_cfg.account_for_upstream(name) {
+                        let url =
+                            upstream_cfg
+                                .url
+                                .as_deref()
+                                .ok_or_else(|| LocalError::Upstream {
+                                    upstream: name.clone(),
+                                    message: "http upstream missing url".to_owned(),
+                                })?;
+                        Some(mgr.header_provider_for_account(sealed_handle_id, url)?)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            let endpoint =
+                connect_single_upstream(name, upstream_cfg, &url_guard, timeout, header_provider)
+                    .await?;
             endpoints.insert(name.clone(), Arc::new(endpoint));
         }
 
@@ -701,6 +1142,31 @@ impl UpstreamManager {
         endpoint.client.call_tool(tool, arguments).await
     }
 
+    /// Invokes a `tools/call` against an HTTP upstream and returns the exact raw HTTP status,
+    /// request ID header, and raw response body bytes for strict downstream classification.
+    pub async fn call_http_tool_raw(
+        &self,
+        upstream: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<RawHttpMcpResponse, RawHttpMcpError> {
+        let Some(endpoint) = self.endpoints.get(upstream) else {
+            return Err(RawHttpMcpError::NotSent {
+                summary: format!("unknown upstream '{upstream}'"),
+            });
+        };
+        let UpstreamClient::Http(http_client) = &endpoint.client else {
+            return Err(RawHttpMcpError::NotSent {
+                summary: format!("upstream '{upstream}' is not an HTTP upstream"),
+            });
+        };
+        let params = json!({
+            "name": tool,
+            "arguments": arguments,
+        });
+        http_client.send_jsonrpc_raw("tools/call", params).await
+    }
+
     /// Returns all currently observed [`ToolDefinition`]s for `upstream` (including tools
     /// currently flagged with a rug-pull mismatch so a canonical `PinDiffRequest` can be built).
     #[must_use]
@@ -745,6 +1211,7 @@ async fn connect_single_upstream(
     cfg: &UpstreamConfig,
     url_guard: &Arc<UrlGuard>,
     timeout: Duration,
+    header_provider: Option<Arc<dyn UpstreamHeaderProvider>>,
 ) -> LocalResult<UpstreamEndpoint> {
     let fs_confinement = if cfg.allowed_roots.is_empty() {
         None
@@ -775,7 +1242,9 @@ async fn connect_single_upstream(
                 upstream: name.to_owned(),
                 message: "http upstream missing url".to_owned(),
             })?;
-            UpstreamClient::Http(HttpUpstreamClient::connect(name, url, url_guard, timeout).await?)
+            UpstreamClient::Http(Box::new(
+                HttpUpstreamClient::connect(name, url, url_guard, timeout, header_provider).await?,
+            ))
         }
     };
 
@@ -791,12 +1260,29 @@ pub(crate) fn extract_jsonrpc_result(
     method: &str,
     payload: Value,
 ) -> LocalResult<Value> {
+    extract_jsonrpc_result_inner(upstream, method, payload, false)
+}
+
+fn extract_jsonrpc_result_inner(
+    upstream: &str,
+    method: &str,
+    payload: Value,
+    redact_error_body: bool,
+) -> LocalResult<Value> {
     if let Some(err) = payload.get("error") {
         let upstream = upstream.to_owned();
-        let message = format!("upstream JSON-RPC error for '{method}': {err}");
+        let code = err.get("code").and_then(Value::as_i64);
+        let message = if redact_error_body {
+            match code {
+                Some(c) => format!("upstream JSON-RPC error for '{method}' (code={c})"),
+                None => format!("upstream JSON-RPC error for '{method}'"),
+            }
+        } else {
+            format!("upstream JSON-RPC error for '{method}': {err}")
+        };
         // These codes mean the request was refused before it ran. Any other error, such as the
         // server's own timeout, leaves the outcome unknown.
-        return Err(match err.get("code").and_then(Value::as_i64) {
+        return Err(match code {
             Some(-32700 | -32602..=-32600) => LocalError::UpstreamRejected { upstream, message },
             _ => LocalError::Upstream { upstream, message },
         });
@@ -810,7 +1296,11 @@ pub(crate) fn extract_jsonrpc_result(
         })
 }
 
-fn parse_sse_jsonrpc_response(upstream: &str, body: &str, expected_id: i64) -> LocalResult<Value> {
+pub(crate) fn parse_sse_jsonrpc_response(
+    upstream: &str,
+    body: &str,
+    expected_id: i64,
+) -> LocalResult<Value> {
     let mut data_buf = String::new();
     let mut last_parsed: Option<Value> = None;
 
@@ -822,7 +1312,7 @@ fn parse_sse_jsonrpc_response(upstream: &str, body: &str, expected_id: i64) -> L
             }
             data_buf.push_str(rest.trim_start());
         } else if line.is_empty() && !data_buf.is_empty() {
-            if let Ok(val) = serde_json::from_str::<Value>(&data_buf) {
+            if let Ok(val) = parse_strict_unique_json(&data_buf) {
                 if val.get("id").and_then(Value::as_i64) == Some(expected_id) {
                     return Ok(val);
                 }
@@ -833,7 +1323,7 @@ fn parse_sse_jsonrpc_response(upstream: &str, body: &str, expected_id: i64) -> L
     }
 
     if !data_buf.is_empty()
-        && let Ok(val) = serde_json::from_str::<Value>(&data_buf)
+        && let Ok(val) = parse_strict_unique_json(&data_buf)
     {
         if val.get("id").and_then(Value::as_i64) == Some(expected_id) {
             return Ok(val);
