@@ -554,6 +554,8 @@ pub struct ActiveAdsPolicyBundle {
     pub stage_policies: PolicySet,
     /// Parsed Amazon Ads Cedar schema.
     pub schema: Schema,
+    /// Two-tier `icy-guard` evaluator bundle kept strictly in sync with `auto_src`/`stage_src`.
+    pub guard_bundle: icy_guard::policy::AdsPolicyBundle,
     /// Cryptographic bundle metadata (`policy_bundle_sha256`, `schema_sha256`, `cedar_version`).
     pub metadata: PolicyBundleMetadata,
 }
@@ -565,6 +567,11 @@ impl ActiveAdsPolicyBundle {
         auto_src: String,
         stage_src: String,
     ) -> Result<Self, PolicyError> {
+        let guard_bundle = icy_guard::policy::AdsPolicyBundle::from_sources_with_schema(
+            &schema_src,
+            &auto_src,
+            &stage_src,
+        )?;
         let schema =
             Schema::from_str(&schema_src).map_err(|e| PolicyError::SchemaParse(e.to_string()))?;
         let auto_policies =
@@ -595,6 +602,7 @@ impl ActiveAdsPolicyBundle {
             auto_policies,
             stage_policies,
             schema,
+            guard_bundle,
             metadata: PolicyBundleMetadata {
                 cedar_version: CEDAR_VERSION.to_owned(),
                 policy_bundle_sha256,

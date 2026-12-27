@@ -113,6 +113,9 @@ pub struct ExportApproverKeysArgs {
     /// historical receipts signed prior to revocation can still be verified offline.
     #[arg(long)]
     pub active_only: bool,
+    /// Directory holding `device.key.pem` used to verify external credential seals before exporting.
+    #[arg(long)]
+    pub key_dir: Option<PathBuf>,
 }
 
 /// Read-only persistence interface used by `export-receipts` and `export-approver-keys`.
@@ -865,6 +868,7 @@ mod tests {
                 db: PathBuf::from("unused"),
                 out: Some(keys_all_path.clone()),
                 active_only: false,
+                key_dir: None,
             },
             &source,
         )
@@ -877,6 +881,7 @@ mod tests {
                 db: PathBuf::from("unused"),
                 out: Some(keys_active_path.clone()),
                 active_only: true,
+                key_dir: None,
             },
             &source,
         )
@@ -984,6 +989,7 @@ mod tests {
                     db: PathBuf::from("unused"),
                     out: Some(link),
                     active_only: false,
+                    key_dir: None,
                 },
                 &source,
             )
@@ -1140,6 +1146,7 @@ mod tests {
                 db: PathBuf::from("unused"),
                 out: None,
                 active_only: false,
+                key_dir: None,
             }),
             &TestFido2Verifier,
             Some(&source),

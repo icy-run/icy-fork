@@ -1635,6 +1635,10 @@ async fn usb_approve_end_to_end_verifies_challenge_displays_details_and_signs_wi
             rp_id: state.rp_id_to_return.clone(),
             expires_at_utc: "2026-12-27T04:00:00Z".to_owned(),
             credential_id_b64url: Some(state.cred_id_b64url.clone()),
+            purpose: None,
+            subject: None,
+            approver_id: None,
+            public_key: None,
         }))
     }
 

@@ -2177,6 +2177,59 @@ impl SqliteStore {
         }
     }
 
+    /// Atomically burns an unused nonce (`used_at_utc = now WHERE nonce_b64url = ?1 AND used_at_utc IS NULL`)
+    /// inside `BEGIN IMMEDIATE` and returns the consumed record, or `None` if unknown or already used.
+    ///
+    /// Unlike [`Self::consume_issued_nonce`], this burns the nonce BEFORE the caller checks expiry,
+    /// purpose, subject, or approver binding so a mismatched attempt still consumes the nonce.
+    pub async fn take_issued_nonce(
+        &self,
+        nonce_b64url: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<IssuedNonceRecord>, StoreError> {
+        require_non_empty("nonce_b64url", nonce_b64url)?;
+        let now_str = format_rfc3339_nanos(now);
+
+        let mut tx = self.begin_immediate().await?;
+        let Some(raw) = sqlx::query(
+            "SELECT nonce_b64url, purpose, subject, approver_id, \
+                    created_at_utc, expires_at_utc, used_at_utc \
+             FROM ads_issued_nonces WHERE nonce_b64url = ?1",
+        )
+        .bind(nonce_b64url)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+
+        let mut record = decode_nonce_row(&raw)?;
+        if record.used_at_utc.is_some() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        let changed = sqlx::query(
+            "UPDATE ads_issued_nonces \
+             SET used_at_utc = ?2 \
+             WHERE nonce_b64url = ?1 AND used_at_utc IS NULL",
+        )
+        .bind(nonce_b64url)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+
+        if changed == 1 {
+            record.used_at_utc = Some(now_str);
+            Ok(Some(record))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Removes expired nonces (`expires_at_utc <= now`). Active used nonces remain stored until
     /// their expiry passes so replay attempts are never mistaken for unknown nonces.
     pub async fn prune_expired_nonces(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {

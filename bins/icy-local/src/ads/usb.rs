@@ -134,6 +134,18 @@ pub struct IssuedAdsNonceResponse {
     /// Optional enrolled credential ID (base64url) suggested by the server for this approver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id_b64url: Option<String>,
+    /// Bound nonce purpose (present when returned by the unified `/v1/ads/nonces` endpoint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<NoncePurpose>,
+    /// Bound nonce subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Bound approver identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_id: Option<String>,
+    /// Browser WebAuthn `PublicKeyCredentialRequestOptions` when the signing digest is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<crate::ads::passkey::BrowserAssertionOptions>,
 }
 
 /// Request payload posted to `POST /v1/ads/stages/{id}/approve` for USB CTAP2 approvals.
