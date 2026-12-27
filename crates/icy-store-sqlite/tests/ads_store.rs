@@ -3229,3 +3229,123 @@ async fn concurrent_two_pools_one_db_file_cannot_exceed_24h_limits() {
     pool_a.close().await;
     pool_b.close().await;
 }
+
+#[tokio::test]
+async fn review_global_freeze_enforced_inside_begin_immediate_for_auto_and_staged() {
+    let dir = tempdir().expect("tempdir");
+    let store = SqliteStore::open(dir.path().join("freeze_tx.db"))
+        .await
+        .expect("open store");
+    let t0 = Utc::now();
+
+    // Activate runtime_state.global_freeze = 1 (e.g. from another process after preflight read).
+    store
+        .set_ads_global_freeze(true, "ops:emergency", t0)
+        .await
+        .expect("activate freeze");
+
+    let limits = AttemptRateLimits {
+        max_account_budget_increase_24h_cents: Some(500_000),
+        max_account_bid_increases_24h: 20,
+        max_campaign_24h_increase_bps: Some(2500),
+        max_target_prior_updates_24h: Some(0),
+    };
+
+    // 1. Automatic write (even a decrease!) MUST be refused inside BEGIN IMMEDIATE when frozen.
+    let mut auto_att = make_auto_attempt(
+        "att-frozen-auto-1",
+        "prof-freeze",
+        AdsEntityType::Campaign,
+        "camp-1",
+        "campaign_management-update_campaign_budget",
+        -1000,
+        t0 + Duration::seconds(1),
+    );
+    auto_att.delta_cents = -1000;
+    let auto_out = store
+        .record_auto_mutation_attempt_checked(&auto_att, &limits, t0 + Duration::seconds(1), |_| {
+            Ok(())
+        })
+        .await
+        .expect("checked auto call");
+    assert_eq!(
+        auto_out,
+        AutoAttemptRecordOutcome::LimitExceeded(AttemptLimitRejection::GlobalFreezeActive),
+        "frozen runtime_state must refuse auto IN_FLIGHT inside BEGIN IMMEDIATE"
+    );
+    assert!(
+        store
+            .get_mutation_attempt("att-frozen-auto-1")
+            .await
+            .unwrap()
+            .is_none(),
+        "frozen auto attempt must not be inserted"
+    );
+
+    // 2. Staged claim MUST also be refused inside BEGIN IMMEDIATE when frozen, leaving stage PENDING.
+    let stage = make_stage_row(
+        "stage-frozen-1",
+        "ppc-bot",
+        "prof-freeze",
+        "campaign_management-update_campaign_budget",
+        t0,
+        t0 + Duration::hours(1),
+    );
+    store.insert_stage_outbox(&stage).await.expect("insert stage");
+    let mut staged_att = make_staged_attempt(
+        "att-frozen-stage-1",
+        &stage,
+        AdsEntityType::Campaign,
+        "camp-1",
+        500,
+        t0 + Duration::seconds(2),
+    );
+    staged_att.delta_cents = 500;
+    let stage_out = store
+        .claim_stage_and_record_attempt_checked(
+            &staged_att,
+            &limits,
+            t0 + Duration::seconds(2),
+            |_| Ok(()),
+        )
+        .await
+        .expect("checked stage claim");
+    assert_eq!(
+        stage_out,
+        StageClaimOutcome::LimitExceeded(AttemptLimitRejection::GlobalFreezeActive),
+        "frozen runtime_state must refuse stage claim inside BEGIN IMMEDIATE"
+    );
+    assert_eq!(
+        store
+            .get_stage_outbox("stage-frozen-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        StageStatus::Pending,
+        "refused frozen claim must leave stage PENDING"
+    );
+    assert!(
+        store
+            .get_mutation_attempt("att-frozen-stage-1")
+            .await
+            .unwrap()
+            .is_none(),
+        "frozen staged attempt must not be inserted"
+    );
+
+    // 3. Missing runtime_state row fails closed with CorruptData inside BEGIN IMMEDIATE.
+    sqlx::query("DELETE FROM runtime_state WHERE id = 1")
+        .execute(store.pool())
+        .await
+        .expect("delete runtime_state");
+    let err = store
+        .record_auto_mutation_attempt_checked(&auto_att, &limits, t0 + Duration::seconds(3), |_| {
+            Ok(())
+        })
+        .await
+        .expect_err("missing runtime_state row must fail closed");
+    assert!(matches!(err, StoreError::CorruptData(_)), "got {err:?}");
+
+    store.close().await;
+}

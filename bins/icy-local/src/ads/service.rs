@@ -1696,12 +1696,14 @@ impl AdsService {
                 // per-profile lock so a dropped client connection never leaves an in-flight call
                 // unrecorded while still allowing startup recovery if the whole process crashes.
                 let svc = Arc::clone(self);
+                let session_owned = session_id.to_owned();
                 let upstream_owned = upstream_name.to_owned();
                 let tool_owned = raw_tool_name.to_owned();
                 let joined = tokio::spawn(async move {
                     let _lock = profile_guard;
                     svc.execute_auto_mutation(
                         call_id,
+                        session_owned,
                         principal,
                         limits,
                         upstream_owned,
@@ -1737,6 +1739,7 @@ impl AdsService {
     async fn execute_auto_mutation(
         &self,
         call_id: Uuid,
+        session_id: String,
         principal: AdsAgentPrincipal,
         limits: AdsAccountLimits,
         upstream_name: String,
@@ -1823,12 +1826,17 @@ impl AdsService {
         match self
             .store
             .record_auto_mutation_attempt_checked(&attempt, &rate_limits, now, |snapshot| {
+                let latch_frozen = self
+                    .freeze_latch
+                    .check(&self.device_id, &principal.principal_id, &session_id)
+                    .is_some();
                 recheck_cedar_with_transactional_snapshot(
                     &active_bundle,
                     &principal,
                     &preflight,
                     PolicyTier::Auto,
                     snapshot,
+                    latch_frozen,
                 )
             })
             .await
@@ -2588,12 +2596,17 @@ impl AdsService {
         match self
             .store
             .claim_stage_and_record_attempt_checked(&attempt, &rate_limits, claim_now, |snapshot| {
+                let latch_frozen = self
+                    .freeze_latch
+                    .check(&self.device_id, &principal.principal_id, "")
+                    .is_some();
                 recheck_cedar_with_transactional_snapshot(
                     &active_bundle,
                     &principal,
                     &preflight,
                     PolicyTier::Stage,
                     snapshot,
+                    latch_frozen,
                 )
             })
             .await

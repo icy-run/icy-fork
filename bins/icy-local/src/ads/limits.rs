@@ -179,10 +179,17 @@ pub(crate) fn recheck_cedar_with_transactional_snapshot(
     preflight: &AdsPreflight,
     tier: PolicyTier,
     snapshot: &TransactionalLedgerSnapshot,
+    latch_frozen: bool,
 ) -> Result<(), AttemptLimitRejection> {
+    let effective_freeze = snapshot.global_freeze || latch_frozen;
+    if effective_freeze {
+        return Err(AttemptLimitRejection::GlobalFreezeActive);
+    }
+
     let updated = match preflight {
         AdsPreflight::Budget(b) => {
             let mut cloned = b.clone();
+            cloned.global_freeze = effective_freeze;
             let projected_bps =
                 project_rolling_24h_increase_bps(snapshot.campaign_24h_increase_bps, b.delta_bps)
                     .map_err(|_| AttemptLimitRejection::PolicyDenied {
@@ -199,6 +206,7 @@ pub(crate) fn recheck_cedar_with_transactional_snapshot(
         }
         AdsPreflight::Bid(b) => {
             let mut cloned = b.clone();
+            cloned.global_freeze = effective_freeze;
             cloned.target_updates_24h = snapshot.target_24h_updates;
             cloned.account_bid_increases_24h = snapshot.account_bid_increases_24h;
             AdsPreflight::Bid(cloned)
@@ -263,6 +271,12 @@ pub(crate) fn recheck_cedar_with_transactional_snapshot(
 #[must_use]
 pub(crate) fn map_limit_rejection_to_api_error(rej: AttemptLimitRejection) -> AdsApiError {
     match &rej {
+        AttemptLimitRejection::GlobalFreezeActive => AdsApiError::with_code_and_reasons(
+            http::StatusCode::FORBIDDEN,
+            "ICY_FROZEN",
+            rej.to_string(),
+            vec!["global-freeze-all-writes".to_owned()],
+        ),
         AttemptLimitRejection::AccountBudgetIncreaseCapUnset => AdsApiError::with_code_and_reasons(
             http::StatusCode::FORBIDDEN,
             ERROR_CODE_ADS_ACCOUNT_LIMIT_UNSET,

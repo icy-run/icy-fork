@@ -35,9 +35,12 @@ pub struct AttemptRateLimits {
 }
 
 /// Exact trailing-24-hour usage snapshot computed inside a `BEGIN IMMEDIATE` transaction
-/// (counting `EXECUTED`, `UNKNOWN`, and `IN_FLIGHT` attempts plus standalone ledger entries).
+/// (counting `EXECUTED`, `UNKNOWN`, and `IN_FLIGHT` attempts plus standalone ledger entries),
+/// together with the live `runtime_state.global_freeze` flag read inside that same transaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransactionalLedgerSnapshot {
+    /// Live `runtime_state.global_freeze` observed inside the `BEGIN IMMEDIATE` transaction.
+    pub global_freeze: bool,
     /// Trailing-24h cumulative positive budget increase cents across the whole account.
     pub account_budget_increase_24h_cents: i64,
     /// Trailing-24h count of target bid increases across the whole account.
@@ -51,6 +54,8 @@ pub struct TransactionalLedgerSnapshot {
 /// Reason a mutation attempt was refused inside the `BEGIN IMMEDIATE` enforcement transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttemptLimitRejection {
+    /// `runtime_state.global_freeze` (or live `FreezeLatch`) is active inside `BEGIN IMMEDIATE`.
+    GlobalFreezeActive,
     /// `max_account_budget_increase_24h_cents` is unset; all budget and bid increases are refused.
     AccountBudgetIncreaseCapUnset,
     /// Whole-account 24h budget increase cap would be exceeded.
@@ -95,6 +100,7 @@ pub enum AttemptLimitRejection {
 impl fmt::Display for AttemptLimitRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::GlobalFreezeActive => f.write_str("Amazon Ads global freeze is active"),
             Self::AccountBudgetIncreaseCapUnset => f.write_str(
                 "budget and bid increases are refused until max_account_budget_increase_24h_cents is configured for this account",
             ),
@@ -397,13 +403,32 @@ pub(crate) async fn query_account_24h_bid_increases_in_tx(
     Ok(count)
 }
 
-/// Reads the complete transactional 24-hour snapshot for `attempt` inside an open
-/// `BEGIN IMMEDIATE` transaction.
+/// Reads the complete transactional 24-hour snapshot and live `runtime_state.global_freeze`
+/// flag for `attempt` inside an open `BEGIN IMMEDIATE` transaction.
 pub(crate) async fn query_snapshot_for_attempt_in_tx(
     conn: &mut SqliteConnection,
     attempt: &MutationAttemptRow,
     now: DateTime<Utc>,
 ) -> Result<TransactionalLedgerSnapshot, StoreError> {
+    let freeze_raw: Option<i64> =
+        sqlx::query_scalar("SELECT global_freeze FROM runtime_state WHERE id = 1")
+            .fetch_optional(&mut *conn)
+            .await?;
+    let global_freeze = match freeze_raw {
+        Some(0) => false,
+        Some(1) => true,
+        Some(other) => {
+            return Err(StoreError::CorruptData(format!(
+                "invalid runtime_state.global_freeze value: {other}"
+            )));
+        }
+        None => {
+            return Err(StoreError::CorruptData(
+                "runtime_state singleton row (id = 1) is missing".to_owned(),
+            ));
+        }
+    };
+
     let account_budget_increase_24h_cents = query_account_24h_budget_increase_cents_in_tx(
         conn,
         &attempt.pinned_profile_id,
@@ -442,6 +467,7 @@ pub(crate) async fn query_snapshot_for_attempt_in_tx(
     };
 
     Ok(TransactionalLedgerSnapshot {
+        global_freeze,
         account_budget_increase_24h_cents,
         account_bid_increases_24h,
         campaign_24h_increase_bps,
@@ -449,12 +475,17 @@ pub(crate) async fn query_snapshot_for_attempt_in_tx(
     })
 }
 
-/// Checks whole-account and per-entity 24-hour limits against `snapshot` inside `BEGIN IMMEDIATE`.
+/// Checks freeze, whole-account, and per-entity 24-hour limits against `snapshot` inside
+/// `BEGIN IMMEDIATE`.
 pub(crate) fn enforce_attempt_limits_in_tx(
     attempt: &MutationAttemptRow,
     snapshot: &TransactionalLedgerSnapshot,
     limits: &AttemptRateLimits,
 ) -> Result<(), AttemptLimitRejection> {
+    if snapshot.global_freeze {
+        return Err(AttemptLimitRejection::GlobalFreezeActive);
+    }
+
     let is_increase = attempt.delta_cents > 0 || attempt.delta_bps > 0;
 
     if is_increase {
