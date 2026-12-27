@@ -12,6 +12,7 @@
 //!   freeze, checked by `icy audit verify`. The other tables have none)
 //! - `canary_tokens` (planted decoy token SHA-256 digests and trip timestamps; zero plaintext)
 
+pub mod ads;
 mod audit;
 mod canary;
 mod codec;
