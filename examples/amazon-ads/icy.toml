@@ -1,0 +1,57 @@
+# Example icy.toml with the Amazon Ads MCP guard enabled.
+# All credentials are placeholder environment variable names — never put real secrets in this file.
+
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "deny"
+approval_timeout_secs = 120
+fatigue_cap_15m = 10
+
+[upstreams.amazon_ads_acme]
+transport = "http"
+url = "https://advertising-ai.amazon.com/mcp"
+
+# Generate a real token hash with `icy init` before running.
+[agents.ppc-bot]
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+allowed_upstreams = ["amazon_ads_acme"]
+
+# Allowlisted Amazon Ads read tools still pass through icy's normal policy rules.
+[[rules]]
+agent = "ppc-bot"
+tools = [
+  "amazon_ads_acme__campaign_management-query_campaign",
+  "amazon_ads_acme__campaign_management-query_target",
+  "amazon_ads_acme__query_campaign",
+  "amazon_ads_acme__query_target",
+]
+verdict = "allow"
+
+[amazon_ads]
+context_file = "/var/lib/icy/ads-context.json"
+context_max_age_secs = 3600
+stage_ttl_secs = 86400
+
+[amazon_ads.accounts.acme]
+upstream = "amazon_ads_acme"
+profile_id = "1234567890"
+advertiser_account_id = "amzn1.ads-account.g.example"
+client_id_env = "AMZ_ACME_CLIENT_ID"
+client_secret_env = "AMZ_ACME_CLIENT_SECRET"
+refresh_token_env = "AMZ_ACME_REFRESH_TOKEN"
+allowed_portfolio_ids = ["port-core"]
+min_daily_budget_cents = 100
+max_daily_budget_cents = 50000
+max_cpc_cents = 300
+
+[amazon_ads.agents.ppc-bot]
+group = "ppc_optimizer"
+account = "acme"
+pinned_profile_id = "1234567890"
+
+# Required for attested hardware security-key enrolment in http://localhost:8737/ads.
+[amazon_ads.security_keys]
+allowed_aaguids = ["2fc0579f-8113-47ea-b116-bb5a8db9202a"]
+attestation_ca_file = "/etc/icy/fido2-attestation-ca.pem"

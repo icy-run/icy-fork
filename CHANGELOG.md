@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Amazon Ads MCP guardrail (`[amazon_ads]` in `icy.toml`, off by default) via new `crates/icy-guard` crate and SQLite migration `0015_amazon_ads_guard.sql`. Guards `update_campaign_budget`, `update_target_bid`, and `delete_campaign` with strict single-change argument parsing, exact `rust_decimal` cent/basis-point math, live Amazon pre-flight + retail `context_file` checks, two-tier Cedar 4.16 policies (`auto.cedar` and `stage.cedar`) formally proved with `cvc5`, per-profile serialization locks, crash-safe `UNKNOWN` outcome recovery, and host-pinned Login with Amazon OAuth2 token refresh. See `docs/amazon-ads.md`.
+- Hardware FIDO2 approval and control plane: unified P-256 assertion verifier (`rpId = "localhost"`, `UP=1`, `UV=1`, `BE=0`, `BS=0`, monotonic `sign_count`, single-use server nonces), attested WebAuthn security-key enrolment with external HMAC row sealing, self-contained local approval UI at `GET /ads`, TOTP stage-approval fallback with single-step window replay protection and restart-persistent lockout, and hardware-only `POST /v1/ads/control/unfreeze` and `cvc5`-verified `POST /v1/ads/control/policies/reload`.
+- Canonical RFC 8785 JCS Ed25519 spend receipts signed by a dedicated `0600` `~/.icy/spend_receipt.key` and offline CLI subcommands: `icy ads public-key`, `icy ads export-receipts`, `icy ads export-approver-keys`, `icy ads verify-receipts` (with dual-root gateway Ed25519 + operator FIDO2 P-256 verification and `--expect-head`), and `icy ads approve` (direct USB CTAP2 behind the optional `usb-fido2` feature).
+
 ## [0.3.0]
 
 ### Before you upgrade

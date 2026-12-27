@@ -1,0 +1,18 @@
+{
+  "as_of": "2026-12-27T02:00:00Z",
+  "profiles": {
+    "1234567890": {
+      "campaigns": {
+        "camp-100": {
+          "min_asin_days_of_supply": 30,
+          "has_buy_box": true
+        }
+      },
+      "targets": {
+        "tgt-200": {
+          "lookback_14d_clicks": 40
+        }
+      }
+    }
+  }
+}
