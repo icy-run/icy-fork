@@ -1474,7 +1474,8 @@ async fn enrolment_and_revocation_authorization_rules_and_bootstrap_race() {
         "second raced admin-password bootstrap must fail atomically"
     );
 
-    // After first key exists, admin password CANNOT enrol another key.
+    // After first key exists, admin password CANNOT enrol another key, and a single existing
+    // hardware key CANNOT directly enrol or revoke a key (two-person / 24h governance required).
     assert!(
         mgr.start_enrolment(
             &store,
@@ -1486,7 +1487,6 @@ async fn enrolment_and_revocation_authorization_rules_and_bootstrap_race() {
         .is_err()
     );
 
-    // Enrolling bob with alice's enrolled hardware key SUCCEEDS.
     let enroll_chal = mgr
         .issue_key_enroll_challenge(&store, "bob", "alice", now)
         .await
@@ -1502,16 +1502,23 @@ async fn enrolment_and_revocation_authorization_rules_and_bootstrap_race() {
         &enroll_chal.nonce_b64url,
         &AssertionLie::default(),
     );
-
-    let bob_start = mgr
-        .start_enrolment(
+    assert!(
+        mgr.start_enrolment(
             &store,
             "bob",
             EnrolmentAuth::ExistingKey(&alice_enroll_proof),
             now,
         )
         .await
-        .expect("start bob enrolment authorized by alice's key");
+        .is_err(),
+        "single existing hardware key must not bypass two-person / 24h governance to enrol bob"
+    );
+
+    // Candidate attestation verifies hardware attestation WITHOUT inserting into fido2_credentials.
+    let bob_start = mgr
+        .start_candidate_attestation(&store, "bob", TEST_ADMIN_TOKEN, now)
+        .await
+        .expect("start bob candidate attestation");
     let mut bob_key = SoftwareHardwareKey::new(24, b"bob-second-key");
     let bob_reg = bob_key.make_credential(
         &bob_start.creation_options.public_key.challenge,
@@ -1527,14 +1534,51 @@ async fn enrolment_and_revocation_authorization_rules_and_bootstrap_race() {
             },
         },
     );
-    let bob_rec = mgr
-        .finish_enrolment(&store, &bob_start.registration_id, &bob_reg, now)
+    // Candidate ceremony cannot be passed to finish_enrolment directly.
+    assert!(
+        mgr.finish_enrolment(&store, &bob_start.registration_id, &bob_reg, now)
+            .await
+            .is_err()
+    );
+
+    // Re-run candidate attestation and finish as a candidate (still not active in DB).
+    let bob_start = mgr
+        .start_candidate_attestation(&store, "bob", TEST_ADMIN_TOKEN, now)
         .await
-        .expect("finish bob enrolment");
+        .expect("start bob candidate attestation 2");
+    let bob_reg = bob_key.make_credential(
+        &bob_start.creation_options.public_key.challenge,
+        &RegistrationLie {
+            rp_id: FIDO2_RP_ID,
+            origin: TEST_ORIGIN,
+            flags: AUTH_DATA_FLAG_UP | AUTH_DATA_FLAG_UV | AUTH_DATA_FLAG_AT,
+            aaguid,
+            attestation: AttestationMode::TrustedPacked {
+                ca: &ca,
+                leaf_key: &leaf_key,
+                cert_aaguid: Some(aaguid),
+            },
+        },
+    );
+    let bob_rec = mgr
+        .finish_candidate_attestation(&store, &bob_start.registration_id, &bob_reg, now)
+        .await
+        .expect("finish bob candidate attestation");
     assert_eq!(bob_rec.approver_id, "bob");
+    assert_eq!(
+        store.count_active_credentials().await.expect("count"),
+        1,
+        "candidate attestation must not activate key in fido2_credentials"
+    );
+
+    // Simulate governance approval inserting bob's sealed credential.
+    store
+        .insert_credential(&bob_rec, false)
+        .await
+        .expect("insert approved bob key");
     assert_eq!(store.count_active_credentials().await.expect("count"), 2);
 
-    // Revoke bob's key using alice's hardware key.
+    // Direct single-key revocation is refused under two-person governance.
     let revoke_chal = mgr
         .issue_key_revoke_challenge(&store, &bob_rec.credential_id_b64url, "alice", now)
         .await
@@ -1551,17 +1595,25 @@ async fn enrolment_and_revocation_authorization_rules_and_bootstrap_race() {
         &revoke_chal.nonce_b64url,
         &AssertionLie::default(),
     );
-
-    let revoker = mgr
-        .revoke_key(
+    assert!(
+        mgr.revoke_key(
             &store,
             &bob_rec.credential_id_b64url,
             &alice_revoke_proof,
             now,
         )
         .await
-        .expect("alice revokes bob's key");
-    assert_eq!(revoker.approver_id, "alice");
+        .is_err(),
+        "direct single-key revoke_key must be refused"
+    );
+
+    // Simulate governance-approved revocation at the store layer to verify triggers & enforcement.
+    assert!(
+        store
+            .revoke_credential(&bob_rec.credential_id_b64url, &now.to_rfc3339())
+            .await
+            .expect("revoke in store")
+    );
     assert_eq!(store.count_active_credentials().await.expect("count"), 1);
 
     // SQLite trigger forbids un-revoking bob's key.
@@ -1603,25 +1655,11 @@ async fn enrolment_and_revocation_authorization_rules_and_bootstrap_race() {
     );
     assert!(mgr.verify_unfreeze(&store, &bob_proof, now).await.is_err());
 
-    // Re-enrolling the same revoked credential ID must be refused.
-    let re_chal = mgr
-        .issue_key_enroll_challenge(&store, "bob", "alice", now)
-        .await
-        .expect("issue re-enroll nonce");
-    let re_nonce: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(&re_chal.nonce_b64url)
-        .expect("nonce")
-        .try_into()
-        .expect("32 bytes");
-    let re_auth = alice_key.sign_webauthn_proof(
-        &compute_key_enroll_signing_digest("bob", &re_nonce),
-        &re_chal.nonce_b64url,
-        &AssertionLie::default(),
-    );
+    // Re-attesting the same revoked credential ID must be refused.
     let re_start = mgr
-        .start_enrolment(&store, "bob", EnrolmentAuth::ExistingKey(&re_auth), now)
+        .start_candidate_attestation(&store, "bob", TEST_ADMIN_TOKEN, now)
         .await
-        .expect("start re-enroll");
+        .expect("start re-attest");
     let re_reg = bob_key.make_credential(
         &re_start.creation_options.public_key.challenge,
         &RegistrationLie {
@@ -1637,7 +1675,7 @@ async fn enrolment_and_revocation_authorization_rules_and_bootstrap_race() {
         },
     );
     assert!(
-        mgr.finish_enrolment(&store, &re_start.registration_id, &re_reg, now)
+        mgr.finish_candidate_attestation(&store, &re_start.registration_id, &re_reg, now)
             .await
             .is_err(),
         "duplicate credential ID (even revoked) must not be re-registered"
@@ -1756,25 +1794,11 @@ async fn lying_software_authenticator_rejected_on_every_assertion_field() {
     let mut alice_key = SoftwareHardwareKey::new(42, b"alice-lie-key");
     enrol_first_key(&mgr, &store, &ca, &leaf_key, &alice_key, "alice").await;
 
-    // Enrol bob via alice's hardware key.
-    let bob_enrol_chal = mgr
-        .issue_key_enroll_challenge(&store, "bob", "alice", now)
-        .await
-        .expect("bob enrol nonce");
-    let bob_enrol_nonce: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(&bob_enrol_chal.nonce_b64url)
-        .expect("nonce")
-        .try_into()
-        .expect("32 bytes");
-    let alice_auth = alice_key.sign_webauthn_proof(
-        &compute_key_enroll_signing_digest("bob", &bob_enrol_nonce),
-        &bob_enrol_chal.nonce_b64url,
-        &AssertionLie::default(),
-    );
+    // Attest and insert bob as a second approver for cross-approver assertion testing.
     let bob_start = mgr
-        .start_enrolment(&store, "bob", EnrolmentAuth::ExistingKey(&alice_auth), now)
+        .start_candidate_attestation(&store, "bob", TEST_ADMIN_TOKEN, now)
         .await
-        .expect("start bob");
+        .expect("start bob candidate");
     let mut bob_key = SoftwareHardwareKey::new(43, b"bob-lie-key");
     let bob_reg = bob_key.make_credential(
         &bob_start.creation_options.public_key.challenge,
@@ -1790,34 +1814,20 @@ async fn lying_software_authenticator_rejected_on_every_assertion_field() {
             },
         },
     );
-    mgr.finish_enrolment(&store, &bob_start.registration_id, &bob_reg, now)
+    let bob_rec = mgr
+        .finish_candidate_attestation(&store, &bob_start.registration_id, &bob_reg, now)
         .await
-        .expect("finish bob");
+        .expect("finish bob candidate");
+    store
+        .insert_credential(&bob_rec, false)
+        .await
+        .expect("insert bob");
 
-    // Enrol charlie with an authenticator whose sign_count is always 0.
-    let charlie_enrol_chal = mgr
-        .issue_key_enroll_challenge(&store, "charlie", "alice", now)
-        .await
-        .expect("charlie enrol nonce");
-    let charlie_enrol_nonce: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(&charlie_enrol_chal.nonce_b64url)
-        .expect("nonce")
-        .try_into()
-        .expect("32 bytes");
-    let alice_auth_2 = alice_key.sign_webauthn_proof(
-        &compute_key_enroll_signing_digest("charlie", &charlie_enrol_nonce),
-        &charlie_enrol_chal.nonce_b64url,
-        &AssertionLie::default(),
-    );
+    // Attest and insert charlie with an authenticator whose sign_count is always 0.
     let charlie_start = mgr
-        .start_enrolment(
-            &store,
-            "charlie",
-            EnrolmentAuth::ExistingKey(&alice_auth_2),
-            now,
-        )
+        .start_candidate_attestation(&store, "charlie", TEST_ADMIN_TOKEN, now)
         .await
-        .expect("start charlie");
+        .expect("start charlie candidate");
     let mut charlie_zero_key = SoftwareHardwareKey::new(44, b"charlie-zero-counter-key");
     charlie_zero_key.always_zero_counter = true;
     let charlie_reg = charlie_zero_key.make_credential(
@@ -1834,9 +1844,14 @@ async fn lying_software_authenticator_rejected_on_every_assertion_field() {
             },
         },
     );
-    mgr.finish_enrolment(&store, &charlie_start.registration_id, &charlie_reg, now)
+    let charlie_rec = mgr
+        .finish_candidate_attestation(&store, &charlie_start.registration_id, &charlie_reg, now)
         .await
-        .expect("finish charlie");
+        .expect("finish charlie candidate");
+    store
+        .insert_credential(&charlie_rec, false)
+        .await
+        .expect("insert charlie");
 
     let stage_a = "stage-item-A";
     let chal_a = compute_approval_challenge_sha256(stage_a, "args-a", "bundle");

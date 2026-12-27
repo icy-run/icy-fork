@@ -540,6 +540,7 @@ struct PendingRegistration {
     state: AttestedPasskeyRegistration,
     expires_at: DateTime<Utc>,
     bootstrapped_with_admin_password: bool,
+    for_candidate_only: bool,
 }
 
 /// Coordinates hardware FIDO2 enrolment (`webauthn-rs`), credential sealing, single-use nonce
@@ -610,10 +611,81 @@ impl PasskeyManager {
         &self.rp_origin
     }
 
+    /// Returns the bound TCP port implied by `rp_origin` (defaults to 80/443 if omitted).
+    #[must_use]
+    pub fn bound_port(&self) -> u16 {
+        Url::parse(&self.rp_origin)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+            .unwrap_or(8737)
+    }
+
+    /// Returns whether trusted attestation CA roots and AAGUIDs are active for enrolment.
+    #[must_use]
+    pub fn has_trust_config(&self) -> bool {
+        self.trust.is_some()
+    }
+
+    /// Constant-time verification of the configured admin password.
+    pub fn verify_admin_password_str(&self, provided: &str) -> LocalResult<()> {
+        self.verify_admin_password(provided)
+    }
+
     /// Returns a reference to the external credential seal key.
     #[must_use]
     pub fn seal_key(&self) -> &CredentialSealKey {
         &self.seal_key
+    }
+
+    /// Builds browser `PublicKeyCredentialRequestOptions` for `approver_id` signing `signing_digest`,
+    /// verifying every active credential's external seal first.
+    pub async fn build_browser_assertion_options<S: PasskeyStore>(
+        &self,
+        store: &S,
+        approver_id: &str,
+        signing_digest: [u8; 32],
+    ) -> LocalResult<BrowserAssertionOptions> {
+        validate_approver_id(approver_id)?;
+        let active_creds = store
+            .list_active_credentials_for_approver(approver_id)
+            .await?;
+        if active_creds.is_empty() {
+            return Err(LocalError::Denied(format!(
+                "approver '{approver_id}' has no active enrolled hardware security keys"
+            )));
+        }
+
+        let mut allow_credentials = Vec::with_capacity(active_creds.len());
+        for cred in &active_creds {
+            if cred.revoked_at_utc.is_some() {
+                continue;
+            }
+            if !self.seal_key.verify_record(cred) {
+                return Err(LocalError::Denied(
+                    "stored hardware security key failed seal verification".to_owned(),
+                ));
+            }
+            let transports = extract_stored_transports(&cred.attested_passkey_json);
+            allow_credentials.push(BrowserAllowCredential {
+                cred_type: "public-key".to_owned(),
+                id: cred.credential_id_b64url.clone(),
+                transports,
+            });
+        }
+        if allow_credentials.is_empty() {
+            return Err(LocalError::Denied(format!(
+                "approver '{approver_id}' has no active enrolled hardware security keys"
+            )));
+        }
+
+        Ok(BrowserAssertionOptions {
+            challenge: URL_SAFE_NO_PAD.encode(signing_digest),
+            timeout: DEFAULT_BROWSER_ASSERTION_TIMEOUT_MS,
+            rp_id: FIDO2_RP_ID.to_owned(),
+            allow_credentials,
+            user_verification: "required".to_owned(),
+            hints: vec!["security-key".to_owned()],
+        })
     }
 
     /// Issues a fresh 32-byte single-use server nonce bound to `(purpose, subject, approver_id)`
@@ -864,6 +936,32 @@ impl PasskeyManager {
             ));
         }
 
+        // 2-5. Verify sealed credential, unified FIDO2 signature, and commit monotonic sign_count.
+        let expected_challenge = expected_digest_fn(&nonce_bytes);
+        self.verify_hardware_proof_against_digest(
+            store,
+            &nonce_row.approver_id,
+            &expected_challenge,
+            proof,
+        )
+        .await
+    }
+
+    /// Verifies a browser WebAuthn or direct USB CTAP2 hardware assertion against an already-consumed
+    /// single-use server nonce bound to `expected_approver_id` and `expected_challenge`.
+    ///
+    /// Loads the credential, enforces non-revoked + external HMAC seal + approver binding, runs the
+    /// single unified `icy_guard::fido2` cryptographic verifier, enforces monotonic `sign_count`,
+    /// and commits the conditional counter update before returning.
+    pub async fn verify_hardware_proof_against_digest<S: PasskeyStore>(
+        &self,
+        store: &S,
+        expected_approver_id: &str,
+        expected_challenge: &[u8; 32],
+        proof: &HardwareAssertionProof,
+    ) -> LocalResult<VerifiedHardwareApproval> {
+        let nonce_b64url = proof.nonce_b64url();
+
         // 2. Load the enrolled credential, enforce non-revoked, and verify external HMAC seal.
         let cred_id = proof.credential_id_b64url();
         if cred_id.is_empty() {
@@ -885,7 +983,7 @@ impl PasskeyManager {
                 "hardware security key failed external seal verification".to_owned(),
             ));
         }
-        if cred.approver_id != nonce_row.approver_id {
+        if cred.approver_id != expected_approver_id {
             return Err(LocalError::Denied(
                 "hardware security key belongs to a different approver than the issued nonce"
                     .to_owned(),
@@ -893,7 +991,6 @@ impl PasskeyManager {
         }
 
         // 3. Decode assertion fields and run the single unified FIDO2 cryptographic check.
-        let expected_challenge = expected_digest_fn(&nonce_bytes);
         let pubkey_sec1 = hex::decode(&cred.p256_pubkey_sec1_hex).map_err(|_| {
             LocalError::Denied("stored hardware public key is malformed".to_owned())
         })?;
@@ -948,7 +1045,7 @@ impl PasskeyManager {
                 rp_id: FIDO2_RP_ID,
                 expected_credential_id: &cred.credential_id_b64url,
                 credential_id: cred_id,
-                expected_challenge: &expected_challenge,
+                expected_challenge,
                 p256_pubkey_sec1: &pubkey_sec1,
                 authenticator_data: &authenticator_data,
                 signature_der: &signature_der,
@@ -1065,12 +1162,14 @@ impl PasskeyManager {
         .await
     }
 
-    /// Starts attested browser WebAuthn enrolment for `approver_id`.
+    /// Starts attested browser WebAuthn enrolment for the **first** hardware security key
+    /// (first setup, when zero active keys are enrolled).
     ///
     /// - When zero active hardware keys exist: requires [`EnrolmentAuth::AdminPassword`] matching
     ///   the configured admin password in constant time.
-    /// - When at least one active hardware key exists: refuses admin-password-only enrolment and
-    ///   requires [`EnrolmentAuth::ExistingKey`] signing `NoncePurpose::KeyEnroll` for `approver_id`.
+    /// - Once at least one active hardware key exists: direct enrolment is unconditionally refused;
+    ///   additional keys must go through [`Self::start_candidate_attestation`] + two-person (or
+    ///   24-hour solo) governance approval.
     pub async fn start_enrolment<S: PasskeyStore>(
         &self,
         store: &S,
@@ -1087,42 +1186,71 @@ impl PasskeyManager {
         })?;
 
         let active_count = store.count_active_credentials().await?;
-        let bootstrapped_with_admin_password = if active_count == 0 {
-            match auth {
-                EnrolmentAuth::AdminPassword(password) => {
-                    self.verify_admin_password(password)?;
-                    true
-                }
-                EnrolmentAuth::ExistingKey(_) => {
-                    return Err(LocalError::Denied(
-                        "no active hardware key is enrolled yet; the first key requires the admin password"
-                            .to_owned(),
-                    ));
-                }
-            }
-        } else {
-            match auth {
-                EnrolmentAuth::AdminPassword(_) => {
-                    return Err(LocalError::Denied(
-                        "enrolling additional hardware keys requires authorization from an already-enrolled hardware key"
-                            .to_owned(),
-                    ));
-                }
-                EnrolmentAuth::ExistingKey(proof) => {
-                    self.verify_hardware_assertion(
-                        store,
-                        NoncePurpose::KeyEnroll,
-                        approver_id,
-                        |nonce| compute_key_enroll_signing_digest(approver_id, nonce),
-                        proof,
-                        now,
-                    )
-                    .await?;
-                    false
-                }
-            }
-        };
+        if active_count > 0 {
+            return Err(LocalError::Denied(
+                "adding a hardware security key after first setup requires two different people (or a 24-hour wait when only one person is enrolled); use the governance change flow"
+                    .to_owned(),
+            ));
+        }
 
+        match auth {
+            EnrolmentAuth::AdminPassword(password) => {
+                self.verify_admin_password(password)?;
+            }
+            EnrolmentAuth::ExistingKey(_) => {
+                return Err(LocalError::Denied(
+                    "no active hardware key is enrolled yet; the first key requires the admin password"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        self.begin_registration_ceremony(store, trust, approver_id, true, false, now)
+            .await
+    }
+
+    /// Starts attested WebAuthn registration for a **candidate** hardware key (after first setup)
+    /// that will be submitted to two-person (or 24-hour solo) governance approval.
+    ///
+    /// Requires the admin password so unauthenticated local callers cannot exhaust ceremony slots,
+    /// and never activates or inserts the key into `fido2_credentials`.
+    pub async fn start_candidate_attestation<S: PasskeyStore>(
+        &self,
+        store: &S,
+        approver_id: &str,
+        admin_password: &str,
+        now: DateTime<Utc>,
+    ) -> LocalResult<EnrolmentStartResponse> {
+        validate_approver_id(approver_id)?;
+        let trust = self.trust.as_ref().ok_or_else(|| {
+            LocalError::Denied(
+                "hardware key attestation is unavailable: [amazon_ads.security_keys] is not configured or has unaccepted changes"
+                    .to_owned(),
+            )
+        })?;
+        self.verify_admin_password(admin_password)?;
+
+        let active_count = store.count_active_credentials().await?;
+        if active_count == 0 {
+            return Err(LocalError::Denied(
+                "no active hardware key exists yet; enrol the first key via /v1/ads/keys/enroll/start"
+                    .to_owned(),
+            ));
+        }
+
+        self.begin_registration_ceremony(store, trust, approver_id, false, true, now)
+            .await
+    }
+
+    async fn begin_registration_ceremony<S: PasskeyStore>(
+        &self,
+        store: &S,
+        trust: &SecurityKeyTrustConfig,
+        approver_id: &str,
+        bootstrapped_with_admin_password: bool,
+        for_candidate_only: bool,
+        now: DateTime<Utc>,
+    ) -> LocalResult<EnrolmentStartResponse> {
         let existing = store
             .list_active_credentials_for_approver(approver_id)
             .await?;
@@ -1182,6 +1310,7 @@ impl PasskeyManager {
                     state: reg_state,
                     expires_at,
                     bootstrapped_with_admin_password,
+                    for_candidate_only,
                 },
             );
         }
@@ -1194,9 +1323,9 @@ impl PasskeyManager {
         })
     }
 
-    /// Completes attested browser WebAuthn enrolment, enforcing trusted CA attestation, AAGUID
-    /// allowlist membership, `UV=1`, `BE=0`, `BS=0`, ES256 P-256 public key extraction, and
-    /// external row sealing before persisting to `fido2_credentials`.
+    /// Completes attested browser WebAuthn enrolment for the **first** hardware key, enforcing
+    /// trusted CA attestation, AAGUID allowlist membership, `UV=1`, `BE=0`, `BS=0`, ES256 P-256
+    /// public key extraction, external sealing, and atomic zero-active-key insertion.
     pub async fn finish_enrolment<S: PasskeyStore>(
         &self,
         store: &S,
@@ -1204,6 +1333,39 @@ impl PasskeyManager {
         reg: &RegisterPublicKeyCredential,
         now: DateTime<Utc>,
     ) -> LocalResult<Fido2CredentialRecord> {
+        let (record, bootstrapped) = self
+            .verify_registration_ceremony(store, registration_id, reg, false, now)
+            .await?;
+
+        store.insert_credential(&record, bootstrapped).await?;
+
+        Ok(record)
+    }
+
+    /// Completes attested WebAuthn registration for a **candidate** key without activating it in
+    /// `fido2_credentials`. The returned sealed record is bound into a two-person / 24-hour
+    /// governance proposal before activation.
+    pub async fn finish_candidate_attestation<S: PasskeyStore>(
+        &self,
+        store: &S,
+        registration_id: &str,
+        reg: &RegisterPublicKeyCredential,
+        now: DateTime<Utc>,
+    ) -> LocalResult<Fido2CredentialRecord> {
+        let (record, _) = self
+            .verify_registration_ceremony(store, registration_id, reg, true, now)
+            .await?;
+        Ok(record)
+    }
+
+    async fn verify_registration_ceremony<S: PasskeyStore>(
+        &self,
+        store: &S,
+        registration_id: &str,
+        reg: &RegisterPublicKeyCredential,
+        expect_candidate_only: bool,
+        now: DateTime<Utc>,
+    ) -> LocalResult<(Fido2CredentialRecord, bool)> {
         let trust = self.trust.as_ref().ok_or_else(|| {
             LocalError::Denied(
                 "hardware key enrolment is unavailable: [amazon_ads.security_keys] is not configured"
@@ -1223,6 +1385,13 @@ impl PasskeyManager {
         .ok_or_else(|| {
             LocalError::Denied("unknown, expired, or already-used enrolment session".to_owned())
         })?;
+
+        if pending.for_candidate_only != expect_candidate_only {
+            return Err(LocalError::Denied(
+                "enrolment session mode mismatch (candidate attestation cannot directly enrol)"
+                    .to_owned(),
+            ));
+        }
 
         if now >= pending.expires_at {
             return Err(LocalError::Denied(
@@ -1315,44 +1484,22 @@ impl PasskeyManager {
             created_at_utc,
         };
 
-        store
-            .insert_credential(&record, pending.bootstrapped_with_admin_password)
-            .await?;
-
-        Ok(record)
+        Ok((record, pending.bootstrapped_with_admin_password))
     }
 
-    /// Revokes `target_credential_id_b64url` after verifying a hardware assertion proof from an
-    /// active enrolled hardware key (`NoncePurpose::KeyRevoke`).
+    /// Direct single-key revocation is disabled under two-person governance: removing a hardware
+    /// security key requires two different people or a 24-hour wait through `/v1/ads/changes`.
     pub async fn revoke_key<S: PasskeyStore>(
         &self,
-        store: &S,
-        target_credential_id_b64url: &str,
-        proof: &HardwareAssertionProof,
-        now: DateTime<Utc>,
+        _store: &S,
+        _target_credential_id_b64url: &str,
+        _proof: &HardwareAssertionProof,
+        _now: DateTime<Utc>,
     ) -> LocalResult<VerifiedHardwareApproval> {
-        validate_subject(target_credential_id_b64url)?;
-        let verified = self
-            .verify_hardware_assertion(
-                store,
-                NoncePurpose::KeyRevoke,
-                target_credential_id_b64url,
-                |nonce| compute_key_revoke_signing_digest(target_credential_id_b64url, nonce),
-                proof,
-                now,
-            )
-            .await?;
-
-        let revoked = store
-            .revoke_credential(target_credential_id_b64url, &format_utc(now))
-            .await?;
-        if !revoked {
-            return Err(LocalError::Denied(
-                "target hardware key not found or already revoked".to_owned(),
-            ));
-        }
-
-        Ok(verified)
+        Err(LocalError::Denied(
+            "revoking a hardware security key requires two different people (or a 24-hour wait); use the governance change flow"
+                .to_owned(),
+        ))
     }
 
     /// Lists all enrolled hardware keys, failing closed if any row fails external seal validation.

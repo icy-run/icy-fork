@@ -31,12 +31,20 @@ use icy_store_sqlite::ads::{
     AutoAttemptRecordOutcome, SpendReceiptExportFilter, StageClaimOutcome, StageListFilter,
     StageTransitionOutcome,
 };
+use icy_store_sqlite::ads_changes::GovernanceChangeStatus;
 use icy_store_sqlite::{AuditHmacKey, CallOutcome, EventRecord, SqliteStore};
 use icy_types::{AuditRow, DecisionStatus, TaintState, Verdict};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::ads::changes::{
+    AdsAlertSink, AdsChangeManager, AttestKeyCandidateFinishBody, AttestedKeyCandidateView,
+    CancelChangeBody, ConfigBaselineHealth, ConfigBaselineStatus, ConfirmChangeBody,
+    ConfirmedGovernanceOutcome, GovernanceChangeView, GovernanceError, GovernanceOverviewResponse,
+    GovernanceSealer, IssueChangeNonceBody, IssuedChangeNonceResponse, NoopAdsAlertSink,
+    ProposeChangeBody, startup_reconcile_config_baseline,
+};
 use crate::ads::cli::AdsExportSource;
 use crate::ads::client::HttpAmazonAdsClient;
 use crate::ads::context::FileRetailContextSource;
@@ -454,6 +462,8 @@ pub struct AdsGatewayOptions {
     pub policy_dir: Option<PathBuf>,
     /// Optional pre-loaded hardware attestation trust configuration (overrides config file load).
     pub security_key_trust: Option<SecurityKeyTrustConfig>,
+    /// Optional alert sink (Slack/Telegram/Discord) notified when a 24-hour governance wait starts.
+    pub alert_sink: Option<Arc<dyn AdsAlertSink>>,
 }
 
 impl fmt::Debug for AdsGatewayOptions {
@@ -762,12 +772,18 @@ impl AdsApiError {
         let code = match &err {
             ControlError::TotpForbidden => "ICY_ADS_TOTP_FORBIDDEN",
             ControlError::PolicyRejected(_) => "ICY_ADS_POLICY_REJECTED",
+            ControlError::TwoPeopleRequired(_) => "ICY_ADS_TWO_PEOPLE_REQUIRED",
             ControlError::PolicyDeniedOnStartup(_) => "ICY_ADS_POLICY_STARTUP_DENIED",
             ControlError::InvalidOrExpiredNonce => "ICY_ADS_INVALID_NONCE",
             ControlError::SignCountRejected => "ICY_ADS_SIGN_COUNT_REJECTED",
             _ => "ICY_ADS_CONTROL_ERROR",
         };
         Self::new(err.status_code(), code, err.to_string())
+    }
+
+    fn from_governance(err: GovernanceError) -> Self {
+        let (status, code) = err.status_and_code();
+        Self::new(status, code, err.to_string())
     }
 
     fn from_local(err: LocalError) -> Self {
@@ -805,6 +821,8 @@ impl AdsApiError {
 /// Runtime coordinator for `[amazon_ads]` guardrails inside `icy-local`.
 pub struct AdsService {
     config: AmazonAdsConfig,
+    effective_config: RwLock<Arc<AmazonAdsConfig>>,
+    config_baseline_status: RwLock<ConfigBaselineStatus>,
     store: SqliteStore,
     freeze_latch: Arc<FreezeLatch>,
     device_id: String,
@@ -812,14 +830,18 @@ pub struct AdsService {
     icy_policy_sha256: String,
     agent_upstream_allowlists: BTreeMap<String, Option<Vec<String>>>,
     ads_client: Arc<dyn AmazonAdsClient>,
-    retail_context: Arc<dyn RetailContextSource>,
+    has_custom_retail_context: bool,
+    retail_context: RwLock<Arc<dyn RetailContextSource>>,
     spend_receipt_key: SpendReceiptKeyPair,
     totp_secrets: Arc<TotpSecretStore>,
     seal_key: CredentialSealKey,
-    trust: Option<SecurityKeyTrustConfig>,
+    has_custom_trust: bool,
+    trust: RwLock<Option<SecurityKeyTrustConfig>>,
+    admin_token: RwLock<Option<String>>,
     passkey: RwLock<Arc<PasskeyManager>>,
     policy_verifier: Arc<dyn PolicyTierVerifier>,
     policy_manager: Arc<AdsPolicyManager>,
+    changes: Arc<AdsChangeManager>,
     profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     _ephemeral_home: Option<tempfile::TempDir>,
 }
@@ -873,13 +895,24 @@ impl AdsService {
             .unwrap_or_else(|| resolved_home.join(TOTP_SECRETS_FILENAME));
         let totp_secrets = Arc::new(TotpSecretStore::open_file(totp_path)?);
 
-        let trust = match options.security_key_trust {
-            Some(trust) => Some(trust),
-            None => ads_config
-                .security_keys
-                .as_ref()
-                .map(SecurityKeyTrustConfig::from_config)
-                .transpose()?,
+        let governance_sealer = GovernanceSealer::from_device_key(device_keypair);
+        let (effective_cfg, baseline_status) =
+            startup_reconcile_config_baseline(&store, &governance_sealer, &ads_config, Utc::now())
+                .await
+                .map_err(|e| LocalError::Gateway(e.to_string()))?;
+
+        let has_custom_trust = options.security_key_trust.is_some();
+        let trust = if baseline_status.disable_new_enrolments {
+            None
+        } else {
+            match options.security_key_trust {
+                Some(trust) => Some(trust),
+                None => effective_cfg
+                    .security_keys
+                    .as_ref()
+                    .map(SecurityKeyTrustConfig::from_config)
+                    .transpose()?,
+            }
         };
 
         let seal_key = CredentialSealKey::from_device_key(device_keypair);
@@ -921,16 +954,31 @@ impl AdsService {
             ),
         };
 
+        let has_custom_retail_context = options.retail_context.is_some();
         let retail_context: Arc<dyn RetailContextSource> = match options.retail_context {
             Some(source) => source,
             None => Arc::new(
-                FileRetailContextSource::from_config(&ads_config)
+                FileRetailContextSource::from_config(&effective_cfg)
                     .map_err(|e| LocalError::Gateway(e.to_string()))?,
             ),
         };
 
+        let alert_sink: Arc<dyn AdsAlertSink> = options
+            .alert_sink
+            .unwrap_or_else(|| Arc::new(NoopAdsAlertSink));
+        let changes = Arc::new(AdsChangeManager::new(
+            store.clone(),
+            governance_sealer,
+            seal_key.clone(),
+            Arc::clone(&policy_verifier),
+            Arc::clone(&policy_manager),
+            alert_sink,
+        ));
+
         let service = Arc::new(Self {
             config: ads_config,
+            effective_config: RwLock::new(Arc::new(effective_cfg)),
+            config_baseline_status: RwLock::new(baseline_status),
             store,
             freeze_latch,
             device_id: device_keypair.device_id().to_owned(),
@@ -938,14 +986,18 @@ impl AdsService {
             icy_policy_sha256,
             agent_upstream_allowlists,
             ads_client,
-            retail_context,
+            has_custom_retail_context,
+            retail_context: RwLock::new(retail_context),
             spend_receipt_key,
             totp_secrets,
             seal_key,
-            trust,
+            has_custom_trust,
+            trust: RwLock::new(trust),
+            admin_token: RwLock::new(options.admin_token),
             passkey: RwLock::new(passkey),
             policy_verifier,
             policy_manager,
+            changes,
             profile_locks: Mutex::new(HashMap::new()),
             _ephemeral_home: ephemeral_home,
         });
@@ -970,12 +1022,21 @@ impl AdsService {
     /// Rebinds the WebAuthn origin (e.g. `http://localhost:<ephemeral_port>`) and admin bootstrap
     /// token once the HTTP listener has bound a concrete port.
     pub fn rebind_webauthn(&self, rp_origin: &str, admin_token: Option<&str>) -> LocalResult<()> {
+        let trust = self
+            .trust
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let rebuilt = Arc::new(PasskeyManager::new(
             rp_origin,
-            self.trust.clone(),
+            trust,
             self.seal_key.clone(),
             admin_token,
         )?);
+        *self
+            .admin_token
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = admin_token.map(str::to_owned);
         let mut guard = self
             .passkey
             .write()
@@ -984,16 +1045,73 @@ impl AdsService {
         Ok(())
     }
 
-    /// Returns the configured [`AmazonAdsConfig`].
+    /// Returns the configured [`AmazonAdsConfig`] from `icy.toml`.
     #[must_use]
     pub fn config(&self) -> &AmazonAdsConfig {
         &self.config
     }
 
-    /// Returns `true` if `upstream` is bound to an `[amazon_ads.accounts.*]` guard.
+    /// Returns the currently enforced (strictly clamped) [`AmazonAdsConfig`].
+    #[must_use]
+    pub fn effective_config(&self) -> Arc<AmazonAdsConfig> {
+        Arc::clone(
+            &self
+                .effective_config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Returns the current sealed `[amazon_ads]` `icy.toml` baseline status.
+    #[must_use]
+    pub fn config_baseline_status(&self) -> ConfigBaselineStatus {
+        self.config_baseline_status
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns the bound TCP port enforced by the Ads `Host` check and WebAuthn origin.
+    #[must_use]
+    pub fn bound_tcp_port(&self) -> u16 {
+        self.passkey_manager().bound_port()
+    }
+
+    /// Returns the two-person / 24-hour governance change manager.
+    #[must_use]
+    pub fn change_manager(&self) -> &Arc<AdsChangeManager> {
+        &self.changes
+    }
+
+    fn current_retail_context(&self) -> Arc<dyn RetailContextSource> {
+        Arc::clone(
+            &self
+                .retail_context
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn check_config_baseline_allows_preflight(
+        &self,
+        preflight: &AdsPreflight,
+    ) -> Result<(), String> {
+        let status = self.config_baseline_status();
+        if status.refuse_increases && preflight.delta_bps() > 0 {
+            return Err(status.reason.unwrap_or_else(|| {
+                "sealed [amazon_ads] config baseline is missing or damaged; budget and bid increases are refused until accepted"
+                    .to_owned()
+            }));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `upstream` is bound to an `[amazon_ads.accounts.*]` guard (including
+    /// newly added unaccepted accounts in `icy.toml`, so they cannot slip past unguarded).
     #[must_use]
     pub fn is_guarded_upstream(&self, upstream: &str) -> bool {
         self.config.is_guarded_upstream(upstream)
+            || self.effective_config().is_guarded_upstream(upstream)
     }
 
     /// Returns the dedicated Ed25519 spend-receipt keypair.
@@ -1231,17 +1349,20 @@ impl AdsService {
                 }
             };
 
-        let Some((sealed_handle_id, account_cfg)) = self.config.account_for_upstream(upstream_name)
+        let eff_cfg = self.effective_config();
+        let Some((sealed_handle_id, account_cfg)) = eff_cfg.account_for_upstream(upstream_name)
         else {
             return GuardedWriteOutcome::Denied {
-                reason: format!("upstream '{upstream_name}' is not bound to an Amazon Ads account"),
+                reason: format!(
+                    "upstream '{upstream_name}' is not bound to an accepted Amazon Ads account"
+                ),
                 reason_ids: vec!["ads_unknown_upstream".to_owned()],
                 error_code: Some("ICY_ADS_DENIED".to_owned()),
                 canonical_args_sha256: canonical_args_sha256_bytes,
             };
         };
 
-        let Some(agent_cfg) = self.config.agent(agent_id) else {
+        let Some(agent_cfg) = eff_cfg.agent(agent_id) else {
             return GuardedWriteOutcome::Denied {
                 reason: format!(
                     "agent '{agent_id}' is not configured under [amazon_ads.agents] (fail-closed)"
@@ -1304,6 +1425,7 @@ impl AdsService {
         };
 
         let state_source = self.state_source();
+        let retail_ctx = self.current_retail_context();
         let preflight = match hydrate_preflight(
             &parsed_req,
             &principal,
@@ -1312,7 +1434,7 @@ impl AdsService {
             Some(session_id),
             &state_source,
             self.ads_client.as_ref(),
-            self.retail_context.as_ref(),
+            retail_ctx.as_ref(),
         )
         .await
         {
@@ -1326,6 +1448,15 @@ impl AdsService {
                 };
             }
         };
+
+        if let Err(reason) = self.check_config_baseline_allows_preflight(&preflight) {
+            return GuardedWriteOutcome::Denied {
+                reason,
+                reason_ids: vec!["ads_config_baseline_required".to_owned()],
+                error_code: Some("ICY_ADS_CONFIG_BASELINE_REQUIRED".to_owned()),
+                canonical_args_sha256: canonical_args_sha256_bytes,
+            };
+        }
 
         let outcome = match active_bundle.guard_bundle.evaluate(&principal, &preflight) {
             Ok(outcome) => outcome,
@@ -1402,7 +1533,7 @@ impl AdsService {
                 let now = Utc::now();
                 let created_at_utc = format_utc(now);
                 let expires_at_utc =
-                    format_utc(now + Duration::seconds(self.config.stage_ttl_secs as i64));
+                    format_utc(now + Duration::seconds(eff_cfg.stage_ttl_secs as i64));
                 let matched_policy_ids_json = match serde_json::to_string(&matched_ids) {
                     Ok(s) => s,
                     Err(e) => {
@@ -1854,8 +1985,8 @@ impl AdsService {
 
     fn stage_row_to_detail_view(&self, row: StageOutboxRow) -> StageDetailView {
         let action = AdsAction::from_tool_name(&row.tool_name);
-        let (entity_type, entity_id, new_amount_cents) = self
-            .config
+        let eff_cfg = self.effective_config();
+        let (entity_type, entity_id, new_amount_cents) = eff_cfg
             .account(&row.sealed_handle_id)
             .and_then(|acct| {
                 icy_guard::args::parse_guarded_args_str(
@@ -2079,7 +2210,7 @@ impl AdsService {
             ));
         }
 
-        // Verify agent and account are still configured and allowed.
+        // Verify agent and account are still configured and allowed under effective config.
         let (agent_cfg, account_cfg) = self.verify_stage_agent_and_account(&latest_row)?;
 
         // Re-parse canonical arguments strictly and verify digest.
@@ -2119,9 +2250,10 @@ impl AdsService {
             ));
         }
 
-        let principal = build_principal(&latest_row.principal_id, agent_cfg);
+        let principal = build_principal(&latest_row.principal_id, &agent_cfg);
         let limits = account_cfg.policy_limits(&latest_row.sealed_handle_id);
         let state_source = self.state_source();
+        let retail_ctx = self.current_retail_context();
 
         // Re-read LIVE Amazon Ads value, LIVE retail context, LIVE freeze, and LIVE 24h ledger.
         // Failure here leaves the row PENDING so a retry could work once live state recovers.
@@ -2133,7 +2265,7 @@ impl AdsService {
             None,
             &state_source,
             self.ads_client.as_ref(),
-            self.retail_context.as_ref(),
+            retail_ctx.as_ref(),
         )
         .await
         .map_err(|err| {
@@ -2161,6 +2293,14 @@ impl AdsService {
 
         let approval_record = verified_approval.expect("approval_record set above");
 
+        if let Err(reason) = self.check_config_baseline_allows_preflight(&preflight) {
+            return Err(AdsApiError::new(
+                http::StatusCode::FORBIDDEN,
+                "ICY_ADS_CONFIG_BASELINE_REQUIRED",
+                format!("{reason} (stage kept PENDING)"),
+            )
+            .with_reasons(vec!["ads_config_baseline_required".to_owned()]));
+        }
         if preflight.global_freeze() {
             return Err(AdsApiError::new(
                 http::StatusCode::FORBIDDEN,
@@ -2722,22 +2862,23 @@ impl AdsService {
     fn verify_stage_agent_and_account(
         &self,
         row: &StageOutboxRow,
-    ) -> Result<(&AmazonAdsAgentConfig, &AmazonAdsAccountConfig), AdsApiError> {
-        let agent_cfg = self.config.agent(&row.principal_id).ok_or_else(|| {
+    ) -> Result<(AmazonAdsAgentConfig, AmazonAdsAccountConfig), AdsApiError> {
+        let eff_cfg = self.effective_config();
+        let agent_cfg = eff_cfg.agent(&row.principal_id).ok_or_else(|| {
             AdsApiError::new(
                 http::StatusCode::FORBIDDEN,
                 "ICY_ADS_UNKNOWN_AGENT",
                 format!(
-                    "agent '{}' is no longer configured under [amazon_ads.agents]",
+                    "agent '{}' is no longer configured under accepted [amazon_ads.agents]",
                     row.principal_id
                 ),
             )
         })?;
-        let account_cfg = self.config.account(&agent_cfg.account).ok_or_else(|| {
+        let account_cfg = eff_cfg.account(&agent_cfg.account).ok_or_else(|| {
             AdsApiError::new(
                 http::StatusCode::FORBIDDEN,
                 "ICY_ADS_UNKNOWN_ACCOUNT",
-                "configured Amazon Ads account not found",
+                "accepted Amazon Ads account not found",
             )
         })?;
         if agent_cfg.group != row.agent_group
@@ -2753,7 +2894,7 @@ impl AdsService {
                 "agent permissions or account bindings no longer allow this staged item",
             ));
         }
-        Ok((agent_cfg, account_cfg))
+        Ok((agent_cfg.clone(), account_cfg.clone()))
     }
 
     /// Rejects a `PENDING` staged item. Requires either a valid proof (`webauthn`, `ctap2`, or
@@ -3281,6 +3422,297 @@ impl AdsService {
             .get_ads_runtime_freeze()
             .await
             .map_err(|e| AdsApiError::from_local(LocalError::Store(e)))
+    }
+
+    // -----------------------------------------------------------------------
+    // Two-person & 24-hour governance changes (Item F)
+    // -----------------------------------------------------------------------
+
+    /// Returns the full governance overview (distinct people, alert status, sealed config
+    /// baseline status, and pending/recent changes).
+    pub async fn governance_overview(
+        &self,
+        status: Option<GovernanceChangeStatus>,
+        limit: Option<u32>,
+    ) -> Result<GovernanceOverviewResponse, AdsApiError> {
+        self.governance_overview_at(status, limit, Utc::now()).await
+    }
+
+    /// Timestamp-injectable variant of [`Self::governance_overview`].
+    pub async fn governance_overview_at(
+        &self,
+        status: Option<GovernanceChangeStatus>,
+        limit: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> Result<GovernanceOverviewResponse, AdsApiError> {
+        self.changes
+            .overview(self.config_baseline_status(), status, limit, now)
+            .await
+            .map_err(AdsApiError::from_governance)
+    }
+
+    /// Loads one governance change by `change_id`.
+    pub async fn get_governance_change(
+        &self,
+        change_id: &str,
+    ) -> Result<GovernanceChangeView, AdsApiError> {
+        self.changes
+            .get_change(change_id, Utc::now())
+            .await
+            .map_err(AdsApiError::from_governance)
+    }
+
+    /// Starts attested WebAuthn registration for a candidate hardware key (after first setup).
+    pub async fn attest_key_candidate_start(
+        &self,
+        approver_id: &str,
+        admin_bearer_token: Option<&str>,
+    ) -> Result<EnrolmentStartResponse, AdsApiError> {
+        self.attest_key_candidate_start_at(approver_id, admin_bearer_token, Utc::now())
+            .await
+    }
+
+    /// Timestamp-injectable variant of [`Self::attest_key_candidate_start`].
+    pub async fn attest_key_candidate_start_at(
+        &self,
+        approver_id: &str,
+        admin_bearer_token: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<EnrolmentStartResponse, AdsApiError> {
+        let passkey_store = SqlitePasskeyStore(self.store.clone());
+        let passkey = self.passkey_manager();
+        self.changes
+            .attest_key_candidate_start(
+                &passkey,
+                &passkey_store,
+                approver_id,
+                admin_bearer_token.unwrap_or(""),
+                now,
+            )
+            .await
+            .map_err(AdsApiError::from_governance)
+    }
+
+    /// Finishes attested WebAuthn registration for a candidate key (NOT activated until approved).
+    pub async fn attest_key_candidate_finish(
+        &self,
+        body: AttestKeyCandidateFinishBody,
+    ) -> Result<AttestedKeyCandidateView, AdsApiError> {
+        self.attest_key_candidate_finish_at(body, Utc::now()).await
+    }
+
+    /// Timestamp-injectable variant of [`Self::attest_key_candidate_finish`].
+    pub async fn attest_key_candidate_finish_at(
+        &self,
+        body: AttestKeyCandidateFinishBody,
+        now: DateTime<Utc>,
+    ) -> Result<AttestedKeyCandidateView, AdsApiError> {
+        let passkey_store = SqlitePasskeyStore(self.store.clone());
+        let passkey = self.passkey_manager();
+        self.changes
+            .attest_key_candidate_finish(
+                &passkey,
+                &passkey_store,
+                &body.registration_id,
+                &body.credential,
+                now,
+            )
+            .await
+            .map_err(AdsApiError::from_governance)
+    }
+
+    /// Issues a fresh single-use nonce bound to a governance proposal hash.
+    pub async fn issue_change_nonce(
+        &self,
+        req: &IssueChangeNonceBody,
+    ) -> Result<IssuedChangeNonceResponse, AdsApiError> {
+        self.issue_change_nonce_at(req, Utc::now()).await
+    }
+
+    /// Timestamp-injectable variant of [`Self::issue_change_nonce`].
+    pub async fn issue_change_nonce_at(
+        &self,
+        req: &IssueChangeNonceBody,
+        now: DateTime<Utc>,
+    ) -> Result<IssuedChangeNonceResponse, AdsApiError> {
+        let passkey_store = SqlitePasskeyStore(self.store.clone());
+        let passkey = self.passkey_manager();
+        self.changes
+            .issue_change_nonce(&passkey, &passkey_store, req, now)
+            .await
+            .map_err(AdsApiError::from_governance)
+    }
+
+    /// Proposes a new governance change with Proof #1.
+    pub async fn propose_governance_change(
+        &self,
+        body: ProposeChangeBody,
+    ) -> Result<GovernanceChangeView, AdsApiError> {
+        self.propose_governance_change_at(body, Utc::now()).await
+    }
+
+    /// Timestamp-injectable variant of [`Self::propose_governance_change`].
+    pub async fn propose_governance_change_at(
+        &self,
+        body: ProposeChangeBody,
+        now: DateTime<Utc>,
+    ) -> Result<GovernanceChangeView, AdsApiError> {
+        let passkey_store = SqlitePasskeyStore(self.store.clone());
+        let passkey = self.passkey_manager();
+        self.changes
+            .propose_change(&passkey, &passkey_store, &self.config, body, now)
+            .await
+            .map_err(AdsApiError::from_governance)
+    }
+
+    /// Confirms (Proof #2) and atomically applies a pending governance change.
+    pub async fn confirm_governance_change(
+        &self,
+        change_id: &str,
+        body: ConfirmChangeBody,
+    ) -> Result<ConfirmedGovernanceOutcome, AdsApiError> {
+        self.confirm_governance_change_at(change_id, body, Utc::now())
+            .await
+    }
+
+    /// Timestamp-injectable variant of [`Self::confirm_governance_change`].
+    pub async fn confirm_governance_change_at(
+        &self,
+        change_id: &str,
+        body: ConfirmChangeBody,
+        now: DateTime<Utc>,
+    ) -> Result<ConfirmedGovernanceOutcome, AdsApiError> {
+        let passkey_store = SqlitePasskeyStore(self.store.clone());
+        let passkey = self.passkey_manager();
+        let outcome = self
+            .changes
+            .confirm_change(
+                &passkey,
+                &passkey_store,
+                &self.config,
+                change_id,
+                body.proof,
+                now,
+            )
+            .await
+            .map_err(AdsApiError::from_governance)?;
+
+        if let ConfirmedGovernanceOutcome::ConfigAccepted {
+            accepted_at_utc,
+            accepted_by,
+            ..
+        } = &outcome
+        {
+            self.apply_accepted_config_in_memory(accepted_at_utc.clone(), accepted_by.clone())?;
+        }
+
+        Ok(outcome)
+    }
+
+    /// Cancels a pending governance change via enrolled hardware key or admin password.
+    pub async fn cancel_governance_change(
+        &self,
+        change_id: &str,
+        body: CancelChangeBody,
+        admin_authenticated: bool,
+    ) -> Result<String, AdsApiError> {
+        self.cancel_governance_change_at(change_id, body, admin_authenticated, Utc::now())
+            .await
+    }
+
+    /// Timestamp-injectable variant of [`Self::cancel_governance_change`].
+    pub async fn cancel_governance_change_at(
+        &self,
+        change_id: &str,
+        body: CancelChangeBody,
+        admin_authenticated: bool,
+        now: DateTime<Utc>,
+    ) -> Result<String, AdsApiError> {
+        let passkey_store = SqlitePasskeyStore(self.store.clone());
+        let passkey = self.passkey_manager();
+        self.changes
+            .cancel_change(
+                &passkey,
+                &passkey_store,
+                change_id,
+                body.proof,
+                admin_authenticated,
+                now,
+            )
+            .await
+            .map_err(AdsApiError::from_governance)
+    }
+
+    fn apply_accepted_config_in_memory(
+        &self,
+        accepted_at_utc: String,
+        accepted_by: String,
+    ) -> Result<(), AdsApiError> {
+        if !self.has_custom_retail_context {
+            let next_ctx = FileRetailContextSource::from_config(&self.config).map_err(|e| {
+                AdsApiError::new(
+                    http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "ICY_ADS_CONFIG_APPLY_ERROR",
+                    e.to_string(),
+                )
+            })?;
+            *self
+                .retail_context
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(next_ctx);
+        }
+
+        if !self.has_custom_trust {
+            let next_trust = self
+                .config
+                .security_keys
+                .as_ref()
+                .map(SecurityKeyTrustConfig::from_config)
+                .transpose()
+                .map_err(AdsApiError::from_local)?;
+            let rp_origin = self.passkey_manager().rp_origin().to_owned();
+            let admin_tok = self
+                .admin_token
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let next_passkey = Arc::new(
+                PasskeyManager::new(
+                    &rp_origin,
+                    next_trust.clone(),
+                    self.seal_key.clone(),
+                    admin_tok.as_deref(),
+                )
+                .map_err(AdsApiError::from_local)?,
+            );
+            *self
+                .trust
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_trust;
+            *self
+                .passkey
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_passkey;
+        }
+
+        *self
+            .effective_config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(self.config.clone());
+
+        let mut status = self
+            .config_baseline_status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.health = ConfigBaselineHealth::Sealed;
+        status.refuse_increases = false;
+        status.disable_new_enrolments = false;
+        status.reason = None;
+        status.loosening_diffs.clear();
+        status.tightened_paths.clear();
+        status.accepted_at_utc = Some(accepted_at_utc);
+        status.accepted_by = Some(accepted_by);
+        Ok(())
     }
 }
 

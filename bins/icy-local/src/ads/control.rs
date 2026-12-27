@@ -151,6 +151,10 @@ pub enum ControlError {
     /// Candidate policy failed parsing, `@id` uniqueness, strict schema validation, or `cvc5` proofs.
     #[error("policy validation/proof rejected: {0}")]
     PolicyRejected(#[from] PolicyError),
+    /// Policy reload loosens the active tier (or `cvc5` could not prove tightening) and therefore
+    /// requires two different people (or a 24-hour wait when only one person is enrolled).
+    #[error("two-person governance approval required: {0}")]
+    TwoPeopleRequired(String),
     /// Persisted policy on disk failed startup integrity or proof checks; Ads writes are denied.
     #[error("Amazon Ads writes denied because persisted policy verification failed: {0}")]
     PolicyDeniedOnStartup(String),
@@ -166,6 +170,7 @@ impl ControlError {
         match self {
             Self::TotpForbidden
             | Self::SignCountRejected
+            | Self::TwoPeopleRequired(_)
             | Self::PolicyDeniedOnStartup(_)
             | Self::Fido2(
                 Fido2Error::UserPresenceRequired
@@ -383,6 +388,35 @@ impl PolicyDiskSealer {
             }
             None => hasher.update([0u8]),
         }
+        // Only append extended two-person proof metadata to the hash when present so existing
+        // single-key persisted proofs keep an identical digest layout.
+        if record.proof.second_approved_by.is_some()
+            || record.proof.second_credential_id_b64url.is_some()
+            || record.proof.second_nonce_b64url.is_some()
+            || record.proof.second_authenticator_data_b64url.is_some()
+            || record.proof.second_signature_b64url.is_some()
+            || record.proof.second_client_data_json_b64url.is_some()
+            || record.proof.governance_change_id.is_some()
+        {
+            hasher.update([2u8]);
+            for opt in [
+                &record.proof.second_approved_by,
+                &record.proof.second_credential_id_b64url,
+                &record.proof.second_nonce_b64url,
+                &record.proof.second_authenticator_data_b64url,
+                &record.proof.second_signature_b64url,
+                &record.proof.second_client_data_json_b64url,
+                &record.proof.governance_change_id,
+            ] {
+                match opt {
+                    Some(v) => {
+                        hasher.update([1u8]);
+                        update_len_prefixed(&mut hasher, v.as_bytes());
+                    }
+                    None => hasher.update([0u8]),
+                }
+            }
+        }
         let digest: [u8; 32] = hasher.finalize().into();
         hex::encode(hmac_sha256_32(&self.key, &digest))
     }
@@ -465,6 +499,58 @@ impl PolicyTierVerifier for SymccPolicyTierVerifier {
     }
 }
 
+/// Proves with `cvc5` whether `candidate_src` allows nothing that `current_src` refused
+/// (`A(candidate) ⊆ A(current)` across every `RequestEnv` in `schema`).
+///
+/// Fails closed: returns `true` ONLY when `cvc5` proves containment across every request
+/// environment. Counterexamples, `unknown` results, or solver errors return `false` so the
+/// candidate is conservatively treated as loosening (requiring two people / 24-hour wait).
+#[async_trait]
+pub trait PolicyTighteningProver: Send + Sync {
+    /// Returns `true` iff `candidate_src` is formally proven to only tighten (or equal)
+    /// `current_src` under `schema`.
+    async fn is_proven_tightening(
+        &self,
+        schema: &Schema,
+        current_src: &str,
+        candidate_src: &str,
+    ) -> bool;
+}
+
+/// Real `cedar-policy-symcc` + `cvc5` implementation of [`PolicyTighteningProver`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SymccPolicyTighteningProver;
+
+/// Default global instance of [`SymccPolicyTighteningProver`].
+pub static DEFAULT_TIGHTENING_PROVER: SymccPolicyTighteningProver = SymccPolicyTighteningProver;
+
+#[async_trait]
+impl PolicyTighteningProver for SymccPolicyTighteningProver {
+    async fn is_proven_tightening(
+        &self,
+        schema: &Schema,
+        current_src: &str,
+        candidate_src: &str,
+    ) -> bool {
+        let Ok(current) = PolicySet::from_str(current_src) else {
+            return false;
+        };
+        let Ok(candidate) = PolicySet::from_str(candidate_src) else {
+            return false;
+        };
+        match verify_bounded_by_floor(schema, &candidate, &current).await {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::info!(
+                    reason = %err,
+                    "cvc5 did not prove candidate policy strictly tightens current tier; treating as loosening"
+                );
+                false
+            }
+        }
+    }
+}
+
 /// Validates that every policy in `pset` carries a non-empty, unique `@id` annotation.
 pub fn validate_unique_policy_ids(pset: &PolicySet) -> Result<(), PolicyError> {
     let mut seen = BTreeSet::new();
@@ -513,6 +599,27 @@ pub struct PolicyProofRecord {
     /// Raw `clientDataJSON` (base64url) if authorized via browser WebAuthn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_data_json_b64url: Option<String>,
+    /// Second enrolled approver identifier when applied via two-person / 24-hour governance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_approved_by: Option<String>,
+    /// Second hardware credential ID (base64url) when applied via governance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_credential_id_b64url: Option<String>,
+    /// Second single-use nonce (base64url) when applied via governance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_nonce_b64url: Option<String>,
+    /// Second raw `authenticatorData` (base64url) when applied via governance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_authenticator_data_b64url: Option<String>,
+    /// Second DER ECDSA P-256 signature (base64url) when applied via governance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_signature_b64url: Option<String>,
+    /// Second raw `clientDataJSON` (base64url) when applied via governance over WebAuthn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_client_data_json_b64url: Option<String>,
+    /// Governance change ID under `ads_governance_changes`, if applied via two-person / 24h flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance_change_id: Option<String>,
     /// Out-of-database device-key HMAC-SHA256 seal protecting the persisted file against disk edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_seal_hex: Option<String>,
@@ -750,6 +857,19 @@ impl AdsPolicyManager {
         let bundle = self.current_bundle()?;
         Ok(bundle.metadata.policy_bundle_sha256 == policy_bundle_sha256
             && bundle.metadata.schema_sha256 == schema_sha256)
+    }
+
+    /// Persists and atomically swaps a policy tier that has already passed fixed `cvc5` safety
+    /// proofs and two-person / 24-hour governance authorization.
+    pub async fn apply_approved_tier_reload(
+        &self,
+        tier: PolicyTier,
+        policy_src: String,
+        policy_src_sha256: String,
+        proof: PolicyProofRecord,
+    ) -> Result<Arc<ActiveAdsPolicyBundle>, ControlError> {
+        self.persist_and_swap(tier, policy_src, policy_src_sha256, proof)
+            .await
     }
 
     /// Atomically persists a verified policy tier to disk (`0600` + fsync + rename) and swaps
@@ -1102,11 +1222,13 @@ pub struct AdsControlPlane<'a, S: ControlPlaneStore + ?Sized> {
     fido2: &'a dyn Fido2AssertionVerifier,
     credential_sealer: &'a dyn CredentialSealVerifier,
     policy_verifier: &'a dyn PolicyTierVerifier,
+    tightening_prover: &'a dyn PolicyTighteningProver,
     policy_manager: &'a AdsPolicyManager,
 }
 
 impl<'a, S: ControlPlaneStore + ?Sized> AdsControlPlane<'a, S> {
-    /// Constructs a new [`AdsControlPlane`] from its contract dependencies.
+    /// Constructs a new [`AdsControlPlane`] from its contract dependencies, using `cvc5`
+    /// ([`SymccPolicyTighteningProver`]) to prove whether a single-key policy reload only tightens.
     #[must_use]
     pub const fn new(
         store: &'a S,
@@ -1120,8 +1242,20 @@ impl<'a, S: ControlPlaneStore + ?Sized> AdsControlPlane<'a, S> {
             fido2,
             credential_sealer,
             policy_verifier,
+            tightening_prover: &DEFAULT_TIGHTENING_PROVER,
             policy_manager,
         }
+    }
+
+    /// Overrides the tightening prover (used in tests to verify fail-closed handling when `cvc5`
+    /// cannot prove tightening or returns `unknown`).
+    #[must_use]
+    pub const fn with_tightening_prover(
+        mut self,
+        tightening_prover: &'a dyn PolicyTighteningProver,
+    ) -> Self {
+        self.tightening_prover = tightening_prover;
+        self
     }
 
     /// Evaluates effective Amazon Ads freeze state:
@@ -1358,6 +1492,25 @@ impl<'a, S: ControlPlaneStore + ?Sized> AdsControlPlane<'a, S> {
             )));
         }
 
+        // Prove with cvc5 that the replacement policy allows nothing the active tier refused.
+        // If not proven (or cvc5 cannot decide), treat as loosening and require two-person / 24h
+        // governance approval rather than a single hardware key.
+        let current_bundle = self.policy_manager.current_bundle()?;
+        let current_src = match req.tier {
+            PolicyTier::Auto => current_bundle.auto_src.as_str(),
+            PolicyTier::Stage => current_bundle.stage_src.as_str(),
+        };
+        if !self
+            .tightening_prover
+            .is_proven_tightening(&current_bundle.schema, current_src, &req.policy_src)
+            .await
+        {
+            return Err(ControlError::TwoPeopleRequired(format!(
+                "reloading '{}' policy loosens rules (or cvc5 could not prove it only tightens); propose a governance change requiring two different people (or a 24-hour wait when only one person is enrolled)",
+                req.tier
+            )));
+        }
+
         let proof_record = PolicyProofRecord {
             verifier: PROOF_VERIFIER_LABEL.to_owned(),
             invariants_checked: REQUIRED_INVARIANTS_LIST
@@ -1371,6 +1524,13 @@ impl<'a, S: ControlPlaneStore + ?Sized> AdsControlPlane<'a, S> {
             authenticator_data_b64url: verified.authenticator_data_b64url,
             signature_b64url: verified.signature_b64url,
             client_data_json_b64url: verified.client_data_json_b64url,
+            second_approved_by: None,
+            second_credential_id_b64url: None,
+            second_nonce_b64url: None,
+            second_authenticator_data_b64url: None,
+            second_signature_b64url: None,
+            second_client_data_json_b64url: None,
+            governance_change_id: None,
             disk_seal_hex: None,
         };
 
