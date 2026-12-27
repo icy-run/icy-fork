@@ -220,7 +220,48 @@ pub fn parse_guarded_args_str(
         .0;
     de.end()
         .map_err(|err| ArgsError::InvalidStructure(format!("trailing JSON data: {err}")))?;
-    parse_guarded_args(tool_name, &value, expected_advertiser_account_id)
+    let parsed = parse_guarded_args(tool_name, &value, expected_advertiser_account_id)?;
+    // Verify raw JSON number tokens directly through `rust_decimal` so `serde_json`'s `f64`
+    // representation cannot silently round sub-cent precision (e.g. `25.0000000000000001` -> `25.0`).
+    validate_raw_json_monetary_tokens(raw_args_json)?;
+    Ok(parsed)
+}
+
+/// Scans every JSON number token outside string literals in `raw_json` and validates it through
+/// exact [`parse_decimal_to_cents`] so no `f64` rounding can hide >2 decimal places.
+fn validate_raw_json_monetary_tokens(raw_json: &str) -> Result<(), ArgsError> {
+    let bytes = raw_json.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                let token = &raw_json[start..i];
+                let _ = parse_decimal_to_cents(token)?;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
 }
 
 /// Wrapper around [`serde_json::Value`] whose deserializer rejects duplicate object keys
@@ -702,5 +743,61 @@ fn apply_decimal_exponent(mut decimal: Decimal, exp: i32) -> Result<Decimal, Arg
             })?;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn review_parse_guarded_args_str_rejects_f64_subcent_rounding() {
+        let budget_json = r#"{
+            "body": {
+                "accessRequestedAccount": { "advertiserAccountId": "amzn1.ads-account.g.x" },
+                "campaigns": [{
+                    "campaignId": "camp-1",
+                    "budgets": [{
+                        "budgetType": "MONETARY",
+                        "recurrenceTimePeriod": "DAILY",
+                        "budgetValue": {
+                            "monetaryBudgetValue": {
+                                "monetaryBudget": { "value": 25.0000000000000001 }
+                            }
+                        }
+                    }]
+                }]
+            }
+        }"#;
+        let err = parse_guarded_args_str(
+            "campaign_management-update_campaign_budget",
+            budget_json,
+            "amzn1.ads-account.g.x",
+        )
+        .expect_err("sub-cent JSON number 25.0000000000000001 must NOT silently round via f64");
+        assert!(
+            matches!(err, ArgsError::InvalidMoney(_)),
+            "expected InvalidMoney, got {err:?}"
+        );
+
+        let bid_json = r#"{
+            "body": {
+                "accessRequestedAccount": { "advertiserAccountId": "amzn1.ads-account.g.x" },
+                "targets": [{
+                    "targetId": "tgt-1",
+                    "bid": { "bid": 1.25000000000000001 }
+                }]
+            }
+        }"#;
+        let err = parse_guarded_args_str(
+            "campaign_management-update_target_bid",
+            bid_json,
+            "amzn1.ads-account.g.x",
+        )
+        .expect_err("sub-cent JSON number 1.25000000000000001 must NOT silently round via f64");
+        assert!(
+            matches!(err, ArgsError::InvalidMoney(_)),
+            "expected InvalidMoney, got {err:?}"
+        );
     }
 }
