@@ -2401,6 +2401,10 @@ async fn send_raw_http_tcp(addr: std::net::SocketAddr, raw_request: &str) -> (u1
     (status, text)
 }
 
+fn toml_path(path: &Path) -> String {
+    toml::Value::String(path.to_str().expect("utf8 path").to_owned()).to_string()
+}
+
 #[tokio::test]
 async fn tcp_host_check_enforces_loopback_with_bound_port_on_ads_page_and_all_ads_routes() {
     let dir = TempDir::new().unwrap();
@@ -2457,7 +2461,7 @@ transport = "http"
 url = "http://{mcp_addr}/mcp"
 
 [amazon_ads]
-context_file = "{ctx}"
+context_file = {ctx}
 context_max_age_secs = 3600
 stage_ttl_secs = 86400
 
@@ -2479,7 +2483,7 @@ account = "acme"
 pinned_profile_id = "123"
 "#,
         mcp_addr = mcp_addr,
-        ctx = ctx_path.display(),
+        ctx = toml_path(&ctx_path),
         acct = ADVERTISER_ACCOUNT_ID,
     );
 

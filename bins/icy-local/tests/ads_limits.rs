@@ -593,7 +593,12 @@ impl Default for LimitsConfigParams {
     }
 }
 
+fn toml_path(path: &Path) -> String {
+    toml::Value::String(path.to_str().expect("utf8 path").to_owned()).to_string()
+}
+
 fn build_toml(mcp_url: &str, context_file: &str, params: &LimitsConfigParams) -> String {
+    let context_file = toml_path(Path::new(context_file));
     let acct_budget_line = match params.max_account_budget_increase_24h_cents {
         Some(v) => format!("max_account_budget_increase_24h_cents = {v}\n"),
         None => String::new(),
@@ -621,7 +626,7 @@ token_sha256 = "{bot_hash}"
 allowed_upstreams = ["amazon_ads_acme"]
 
 [amazon_ads]
-context_file = "{context_file}"
+context_file = {context_file}
 context_max_age_secs = 3600
 stage_ttl_secs = 86400
 

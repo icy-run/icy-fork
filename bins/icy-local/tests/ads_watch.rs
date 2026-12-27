@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -82,6 +82,21 @@ async fn spawn_router(app: Router) -> SocketAddr {
         let _ = axum::serve(listener, app).await;
     });
     addr
+}
+
+fn abs_test_path(parts: &[&str]) -> PathBuf {
+    #[cfg(windows)]
+    let mut path = PathBuf::from(r"C:\");
+    #[cfg(not(windows))]
+    let mut path = PathBuf::from("/");
+    for part in parts {
+        path.push(part);
+    }
+    path
+}
+
+fn toml_path(path: &Path) -> String {
+    toml::Value::String(path.to_str().expect("utf8 path").to_owned()).to_string()
 }
 
 fn sample_ads_config(upstream: &str, context_file: &Path) -> AmazonAdsConfig {
@@ -699,6 +714,7 @@ async fn make_http_watch_client(
         .with_state(Arc::clone(&query_state));
     let mcp_addr = spawn_router(mcp_app).await;
 
+    let ctx = toml_path(&abs_test_path(&["tmp", "unused-watch-context.json"]));
     let toml = format!(
         r#"
 version = 1
@@ -708,7 +724,7 @@ transport = "http"
 url = "http://{mcp_addr}/mcp"
 
 [amazon_ads]
-context_file = "/tmp/unused-watch-context.json"
+context_file = {ctx}
 outside_check_secs = 600
 
 [amazon_ads.accounts.acme]
@@ -1394,7 +1410,7 @@ transport = "http"
 url = "http://127.0.0.1:19999/mcp"
 
 [amazon_ads]
-context_file = "{}"
+context_file = {}
 outside_check_secs = 600
 
 [amazon_ads.accounts.acme]
@@ -1415,7 +1431,7 @@ group = "ppc_optimizer"
 account = "acme"
 pinned_profile_id = "{PROFILE_ID}"
 "#,
-        ctx_path.display()
+        toml_path(&ctx_path)
     );
     let cfg = parse_config(&toml).expect("parse");
     let ads_cfg = cfg.amazon_ads.clone().expect("ads");
@@ -1990,7 +2006,7 @@ transport = "http"
 url = "http://{mcp_addr}/mcp"
 
 [amazon_ads]
-context_file = "{}"
+context_file = {}
 outside_check_secs = 300
 
 [amazon_ads.accounts.acme]
@@ -2005,7 +2021,7 @@ min_daily_budget_cents = 100
 max_daily_budget_cents = 50000
 max_cpc_cents = 300
 "#,
-        ctx_path.display()
+        toml_path(&ctx_path)
     );
     let cfg_path = tmp.path().join("icy.toml");
     std::fs::write(&cfg_path, &toml).unwrap();
@@ -2834,9 +2850,11 @@ async fn doctor_reports_missing_and_configured_outside_copy() {
 
     // 1. [amazon_ads] configured WITHOUT [receipts] -> doctor warns there is no outside copy.
     let cfg_no_copy = tmp.path().join("no-copy.toml");
+    let ctx = toml_path(&abs_test_path(&["tmp", "ads-ctx.json"]));
     std::fs::write(
         &cfg_no_copy,
-        r#"
+        format!(
+            r#"
 version = 1
 
 [upstreams.amazon_ads_acme]
@@ -2844,7 +2862,7 @@ transport = "http"
 url = "http://127.0.0.1:18080/mcp"
 
 [amazon_ads]
-context_file = "/tmp/ads-ctx.json"
+context_file = {ctx}
 
 [amazon_ads.accounts.acme]
 upstream = "amazon_ads_acme"
@@ -2856,7 +2874,8 @@ refresh_token_env = "AMZ_DOC_REFRESH"
 min_daily_budget_cents = 100
 max_daily_budget_cents = 50000
 max_cpc_cents = 300
-"#,
+"#
+        ),
     )
     .unwrap();
 

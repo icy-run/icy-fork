@@ -627,9 +627,29 @@ fn validate_guarded_upstream_url(
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use crate::parse_config;
 
-    const VALID_ADS_TOML: &str = r#"
+    fn abs_test_path(parts: &[&str]) -> PathBuf {
+        #[cfg(windows)]
+        let mut path = PathBuf::from(r"C:\");
+        #[cfg(not(windows))]
+        let mut path = PathBuf::from("/");
+        for part in parts {
+            path.push(part);
+        }
+        path
+    }
+
+    fn toml_path(path: &Path) -> String {
+        toml::Value::String(path.to_str().expect("utf8 path").to_owned()).to_string()
+    }
+
+    fn valid_ads_toml() -> String {
+        let context_file = toml_path(&abs_test_path(&["var", "lib", "icy", "ads-context.json"]));
+        format!(
+            r#"
 version = 1
 
 [upstreams.amazon_ads_acme]
@@ -637,7 +657,7 @@ transport = "http"
 url = "https://advertising-ai.amazon.com/mcp"
 
 [amazon_ads]
-context_file = "/var/lib/icy/ads-context.json"
+context_file = {context_file}
 context_max_age_secs = 3600
 stage_ttl_secs = 86400
 
@@ -657,14 +677,16 @@ max_cpc_cents = 300
 group = "ppc_optimizer"
 account = "acme"
 pinned_profile_id = "123"
-"#;
+"#
+        )
+    }
 
     #[test]
     fn parses_valid_amazon_ads_config_and_defaults_off_when_omitted() {
         let minimal = parse_config("version = 1\n").expect("minimal config");
         assert!(minimal.amazon_ads.is_none());
 
-        let cfg = parse_config(VALID_ADS_TOML).expect("valid amazon_ads config");
+        let cfg = parse_config(&valid_ads_toml()).expect("valid amazon_ads config");
         let ads = cfg.amazon_ads.as_ref().expect("amazon_ads present");
         assert_eq!(ads.context_max_age_secs, 3600);
         assert_eq!(ads.stage_ttl_secs, 86400);
@@ -686,7 +708,8 @@ pinned_profile_id = "123"
 
     #[test]
     fn validates_whole_account_24h_limits() {
-        let with_limits = VALID_ADS_TOML.replace(
+        let valid_toml = valid_ads_toml();
+        let with_limits = valid_toml.replace(
             "max_cpc_cents = 300",
             "max_cpc_cents = 300\nmax_account_budget_increase_24h_cents = 100000\nmax_account_bid_increases_24h = 5",
         );
@@ -707,7 +730,7 @@ pinned_profile_id = "123"
             "max_cpc_cents = 300\nmax_account_bid_increases_24h = 0",
             "max_cpc_cents = 300\nmax_account_bid_increases_24h = -5",
         ] {
-            let toml = VALID_ADS_TOML.replace("max_cpc_cents = 300", bad_snippet);
+            let toml = valid_toml.replace("max_cpc_cents = 300", bad_snippet);
             assert!(
                 parse_config(&toml).is_err(),
                 "expected '{bad_snippet}' to be rejected"
@@ -717,13 +740,14 @@ pinned_profile_id = "123"
 
     #[test]
     fn allows_eu_fe_and_loopback_endpoints_and_refuses_lite_and_non_amazon_hosts() {
+        let valid_toml = valid_ads_toml();
         for url in [
             "https://advertising-ai-eu.amazon.com/mcp",
             "https://advertising-ai-fe.amazon.com/mcp",
             "http://127.0.0.1:18080/mcp",
             "http://[::1]:18080/mcp",
         ] {
-            let toml = VALID_ADS_TOML.replace("https://advertising-ai.amazon.com/mcp", url);
+            let toml = valid_toml.replace("https://advertising-ai.amazon.com/mcp", url);
             parse_config(&toml).unwrap_or_else(|e| panic!("expected '{url}' to succeed: {e}"));
         }
 
@@ -736,7 +760,7 @@ pinned_profile_id = "123"
             "https://advertising-ai.amazon.com/other",
             "https://user:pass@advertising-ai.amazon.com/mcp",
         ] {
-            let toml = VALID_ADS_TOML.replace("https://advertising-ai.amazon.com/mcp", bad_url);
+            let toml = valid_toml.replace("https://advertising-ai.amazon.com/mcp", bad_url);
             assert!(
                 parse_config(&toml).is_err(),
                 "expected '{bad_url}' to be rejected"
@@ -746,8 +770,9 @@ pinned_profile_id = "123"
 
     #[test]
     fn refuses_unguarded_second_amazon_ads_upstream() {
+        let valid_toml = valid_ads_toml();
         let toml = format!(
-            "{VALID_ADS_TOML}\n[upstreams.sneaky]\ntransport = \"http\"\nurl = \"https://advertising-ai-eu.amazon.com/mcp\"\n"
+            "{valid_toml}\n[upstreams.sneaky]\ntransport = \"http\"\nurl = \"https://advertising-ai-eu.amazon.com/mcp\"\n"
         );
         let err = parse_config(&toml).expect_err("must reject unguarded Amazon Ads upstream");
         assert!(err.to_string().contains("sneaky"));
@@ -755,8 +780,9 @@ pinned_profile_id = "123"
 
     #[test]
     fn refuses_two_accounts_sharing_one_upstream() {
+        let valid_toml = valid_ads_toml();
         let toml = format!(
-            r#"{VALID_ADS_TOML}
+            r#"{valid_toml}
 [amazon_ads.accounts.beta]
 upstream = "amazon_ads_acme"
 profile_id = "456"
@@ -775,16 +801,17 @@ max_cpc_cents = 300
 
     #[test]
     fn refuses_pasted_secrets_without_echoing_them_and_blocks_stdio_env_allow() {
-        let pasted = VALID_ADS_TOML.replace("AMZ_ACME_REFRESH_TOKEN", "Atzr|IwEB_super_secret");
+        let valid_toml = valid_ads_toml();
+        let pasted = valid_toml.replace("AMZ_ACME_REFRESH_TOKEN", "Atzr|IwEB_super_secret");
         let err = parse_config(&pasted).expect_err("pasted refresh token must fail");
         assert!(!err.to_string().contains("super_secret"));
 
-        let amzn_id = VALID_ADS_TOML.replace("AMZ_ACME_CLIENT_ID", "amzn1_secret_client");
+        let amzn_id = valid_toml.replace("AMZ_ACME_CLIENT_ID", "amzn1_secret_client");
         let err = parse_config(&amzn_id).expect_err("pasted amzn1 client id must fail");
         assert!(!err.to_string().contains("secret_client"));
 
         let stdio_leak = format!(
-            "{VALID_ADS_TOML}\n[upstreams.helper]\ntransport = \"stdio\"\ncommand = \"/bin/echo\"\nenv_allow = [\"AMZ_ACME_REFRESH_TOKEN\"]\n"
+            "{valid_toml}\n[upstreams.helper]\ntransport = \"stdio\"\ncommand = \"/bin/echo\"\nenv_allow = [\"AMZ_ACME_REFRESH_TOKEN\"]\n"
         );
         let err = parse_config(&stdio_leak)
             .expect_err("stdio upstream must not inherit amazon_ads secret env vars");
@@ -793,11 +820,13 @@ max_cpc_cents = 300
 
     #[test]
     fn validates_security_keys_and_refuses_nil_aaguid_or_relative_paths() {
+        let valid_toml = valid_ads_toml();
+        let ca_path = toml_path(&abs_test_path(&["etc", "icy", "yubico-ca.pem"]));
         let with_keys = format!(
-            r#"{VALID_ADS_TOML}
+            r#"{valid_toml}
 [amazon_ads.security_keys]
 allowed_aaguids = ["2fc0579f-8113-47ea-b116-bb5a8db9202a"]
-attestation_ca_file = "/etc/icy/yubico-ca.pem"
+attestation_ca_file = {ca_path}
 "#
         );
         parse_config(&with_keys).expect("valid security_keys");
@@ -808,67 +837,74 @@ attestation_ca_file = "/etc/icy/yubico-ca.pem"
         );
         assert!(parse_config(&nil_aaguid).is_err());
 
-        let rel_ca = with_keys.replace("/etc/icy/yubico-ca.pem", "yubico-ca.pem");
+        let rel_ca = with_keys.replace(&ca_path, "\"yubico-ca.pem\"");
         assert!(parse_config(&rel_ca).is_err());
 
-        let traversal =
-            VALID_ADS_TOML.replace("/var/lib/icy/ads-context.json", "/var/lib/../ads.json");
+        let ctx_path = toml_path(&abs_test_path(&["var", "lib", "icy", "ads-context.json"]));
+        let traversal_path = toml_path(&abs_test_path(&["var", "lib", "..", "ads.json"]));
+        let traversal = valid_toml.replace(&ctx_path, &traversal_path);
         assert!(parse_config(&traversal).is_err());
     }
 
     #[test]
     fn validates_budget_bid_limits_agent_refs_and_unknown_fields() {
-        let inverted = VALID_ADS_TOML.replace(
+        let valid_toml = valid_ads_toml();
+        let inverted = valid_toml.replace(
             "min_daily_budget_cents = 100",
             "min_daily_budget_cents = 60000",
         );
         assert!(parse_config(&inverted).is_err());
 
-        let zero_cpc = VALID_ADS_TOML.replace("max_cpc_cents = 300", "max_cpc_cents = 0");
+        let zero_cpc = valid_toml.replace("max_cpc_cents = 300", "max_cpc_cents = 0");
         assert!(parse_config(&zero_cpc).is_err());
 
-        let missing_acct = VALID_ADS_TOML.replace("account = \"acme\"", "account = \"ghost\"");
+        let missing_acct = valid_toml.replace("account = \"acme\"", "account = \"ghost\"");
         assert!(parse_config(&missing_acct).is_err());
 
-        let unknown_field = format!("{VALID_ADS_TOML}\nbypass_guard = true\n");
+        let unknown_field = format!("{valid_toml}\nbypass_guard = true\n");
         assert!(parse_config(&unknown_field).is_err());
 
         // Intentionally allow mismatched pinned_profile_id at config load so Cedar compares two real values.
         let diff_profile =
-            VALID_ADS_TOML.replace("pinned_profile_id = \"123\"", "pinned_profile_id = \"999\"");
+            valid_toml.replace("pinned_profile_id = \"123\"", "pinned_profile_id = \"999\"");
         parse_config(&diff_profile).expect("Cedar compares pinned_profile_id vs header_profile_id");
     }
 
     #[test]
     fn rejects_invalid_ttls_empty_accounts_wildcards_stdio_upstreams_and_duplicate_envs() {
+        let valid_toml = valid_ads_toml();
+        let context_file = toml_path(&abs_test_path(&["var", "lib", "icy", "ads-context.json"]));
+        let ca_path = toml_path(&abs_test_path(&["etc", "icy", "ca.pem"]));
+
         let zero_age =
-            VALID_ADS_TOML.replace("context_max_age_secs = 3600", "context_max_age_secs = 0");
+            valid_toml.replace("context_max_age_secs = 3600", "context_max_age_secs = 0");
         assert!(parse_config(&zero_age).is_err());
 
-        let zero_ttl = VALID_ADS_TOML.replace("stage_ttl_secs = 86400", "stage_ttl_secs = 0");
+        let zero_ttl = valid_toml.replace("stage_ttl_secs = 86400", "stage_ttl_secs = 0");
         assert!(parse_config(&zero_ttl).is_err());
 
-        let dup_portfolio = VALID_ADS_TOML.replace("[\"port-1\"]", "[\"port-1\", \"port-1\"]");
+        let dup_portfolio = valid_toml.replace("[\"port-1\"]", "[\"port-1\", \"port-1\"]");
         assert!(parse_config(&dup_portfolio).is_err());
 
-        let wildcard_portfolio = VALID_ADS_TOML.replace("[\"port-1\"]", "[\"*\"]");
+        let wildcard_portfolio = valid_toml.replace("[\"port-1\"]", "[\"*\"]");
         assert!(parse_config(&wildcard_portfolio).is_err());
 
-        let dup_env = VALID_ADS_TOML.replace("AMZ_ACME_CLIENT_SECRET", "AMZ_ACME_CLIENT_ID");
+        let dup_env = valid_toml.replace("AMZ_ACME_CLIENT_SECRET", "AMZ_ACME_CLIENT_ID");
         assert!(parse_config(&dup_env).is_err());
 
         let wildcard_agent =
-            VALID_ADS_TOML.replace("[amazon_ads.agents.ppc-bot]", "[amazon_ads.agents.\"*\"]");
+            valid_toml.replace("[amazon_ads.agents.ppc-bot]", "[amazon_ads.agents.\"*\"]");
         assert!(parse_config(&wildcard_agent).is_err());
 
-        let stdio_upstream = r#"
+        let stdio_upstream = format!(
+            r#"
 version = 1
 [upstreams.amazon_ads_acme]
 transport = "stdio"
 command = "/bin/echo"
 
 [amazon_ads]
-context_file = "/var/lib/icy/ads-context.json"
+context_file = {context_file}
 
 [amazon_ads.accounts.acme]
 upstream = "amazon_ads_acme"
@@ -880,31 +916,35 @@ refresh_token_env = "AMZ_ACME_REFRESH_TOKEN"
 min_daily_budget_cents = 100
 max_daily_budget_cents = 50000
 max_cpc_cents = 300
-"#;
-        assert!(parse_config(stdio_upstream).is_err());
+"#
+        );
+        assert!(parse_config(&stdio_upstream).is_err());
 
-        let empty_accounts = r#"
+        let empty_accounts = format!(
+            r#"
 version = 1
 [amazon_ads]
-context_file = "/var/lib/icy/ads-context.json"
-"#;
-        assert!(parse_config(empty_accounts).is_err());
+context_file = {context_file}
+"#
+        );
+        assert!(parse_config(&empty_accounts).is_err());
 
         let empty_aaguids = format!(
-            "{VALID_ADS_TOML}\n[amazon_ads.security_keys]\nallowed_aaguids = []\nattestation_ca_file = \"/etc/icy/ca.pem\"\n"
+            "{valid_toml}\n[amazon_ads.security_keys]\nallowed_aaguids = []\nattestation_ca_file = {ca_path}\n"
         );
         assert!(parse_config(&empty_aaguids).is_err());
 
         let dup_aaguids = format!(
-            "{VALID_ADS_TOML}\n[amazon_ads.security_keys]\nallowed_aaguids = [\"2fc0579f-8113-47ea-b116-bb5a8db9202a\", \"2FC0579F-8113-47EA-B116-BB5A8DB9202A\"]\nattestation_ca_file = \"/etc/icy/ca.pem\"\n"
+            "{valid_toml}\n[amazon_ads.security_keys]\nallowed_aaguids = [\"2fc0579f-8113-47ea-b116-bb5a8db9202a\", \"2FC0579F-8113-47EA-B116-BB5A8DB9202A\"]\nattestation_ca_file = {ca_path}\n"
         );
         assert!(parse_config(&dup_aaguids).is_err());
     }
 
     #[test]
     fn validates_outside_check_secs_bounds_and_default() {
+        let valid_toml = valid_ads_toml();
         for valid in [300, 1800, 86400] {
-            let toml = VALID_ADS_TOML.replace(
+            let toml = valid_toml.replace(
                 "stage_ttl_secs = 86400",
                 &format!("stage_ttl_secs = 86400\noutside_check_secs = {valid}"),
             );
@@ -916,7 +956,7 @@ context_file = "/var/lib/icy/ads-context.json"
             );
         }
         for invalid in [0, 299, 86401] {
-            let toml = VALID_ADS_TOML.replace(
+            let toml = valid_toml.replace(
                 "stage_ttl_secs = 86400",
                 &format!("stage_ttl_secs = 86400\noutside_check_secs = {invalid}"),
             );
@@ -929,6 +969,7 @@ context_file = "/var/lib/icy/ads-context.json"
 
     #[test]
     fn review_url_port_query_fragment_dot_percent_lite_and_subdomain_host_checks() {
+        let valid_toml = valid_ads_toml();
         // Remote URLs with non-443 port, query, fragment, trailing dot, or obfuscated /mcp/lite must fail!
         for bad_url in [
             "https://advertising-ai.amazon.com:8443/mcp",
@@ -939,7 +980,7 @@ context_file = "/var/lib/icy/ads-context.json"
             "http://127.0.0.1:18080/mcp//lite",
             "http://127.0.0.1:18080/mcp/./lite",
         ] {
-            let toml = VALID_ADS_TOML.replace("https://advertising-ai.amazon.com/mcp", bad_url);
+            let toml = valid_toml.replace("https://advertising-ai.amazon.com/mcp", bad_url);
             assert!(
                 parse_config(&toml).is_err(),
                 "expected guarded URL '{bad_url}' to be rejected"
@@ -955,7 +996,7 @@ context_file = "/var/lib/icy/ads-context.json"
             "https://ads.amazon.com/mcp",
         ] {
             let toml = format!(
-                "{VALID_ADS_TOML}\n[upstreams.bypass]\ntransport = \"http\"\nurl = \"{unguarded_url}\"\n"
+                "{valid_toml}\n[upstreams.bypass]\ntransport = \"http\"\nurl = \"{unguarded_url}\"\n"
             );
             assert!(
                 parse_config(&toml).is_err(),

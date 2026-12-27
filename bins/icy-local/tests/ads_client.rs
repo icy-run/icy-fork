@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -440,11 +440,27 @@ fn default_env() -> Arc<MapEnvLookup> {
     ]))
 }
 
+fn abs_test_path(parts: &[&str]) -> PathBuf {
+    #[cfg(windows)]
+    let mut path = PathBuf::from(r"C:\");
+    #[cfg(not(windows))]
+    let mut path = PathBuf::from("/");
+    for part in parts {
+        path.push(part);
+    }
+    path
+}
+
+fn toml_path(path: &Path) -> String {
+    toml::Value::String(path.to_str().expect("utf8 path").to_owned()).to_string()
+}
+
 fn build_test_config(
     ads_url: &str,
     extra_upstream_url: Option<&str>,
     context_path: &str,
 ) -> icy_config::IcyConfig {
+    let context_toml = toml_path(Path::new(context_path));
     let extra = match extra_upstream_url {
         Some(url) => format!(
             r#"
@@ -464,7 +480,7 @@ transport = "http"
 url = "{ads_url}"
 {extra}
 [amazon_ads]
-context_file = "{context_path}"
+context_file = {context_toml}
 context_max_age_secs = 3600
 stage_ttl_secs = 86400
 
@@ -1601,11 +1617,12 @@ async fn write_outcome_classification_complete() {
         None,
         ctx_path.to_str().unwrap(),
     );
+    // Windows loopback connect to a closed port takes ~2.1s to return WSAECONNREFUSED.
     let closed_client = HttpAmazonAdsClient::from_config(
         &closed_cfg,
         Arc::clone(&token_mgr),
         Arc::clone(&url_guard),
-        Duration::from_secs(2),
+        Duration::from_secs(10),
     )
     .unwrap();
     let res = closed_client
@@ -1863,7 +1880,9 @@ async fn retail_context_file_validation_and_live_reload() {
 
     // Constructor rejects relative path, traversal, and zero max_age.
     assert!(FileRetailContextSource::new(PathBuf::from("rel/ctx.json"), 60).is_err());
-    assert!(FileRetailContextSource::new(PathBuf::from("/tmp/../etc/ctx.json"), 60).is_err());
+    assert!(
+        FileRetailContextSource::new(abs_test_path(&["tmp", "..", "etc", "ctx.json"]), 60).is_err()
+    );
     assert!(FileRetailContextSource::new(ctx_path, 0).is_err());
 }
 
@@ -2131,7 +2150,7 @@ transport = "http"
 url = "{beta_url}"
 
 [amazon_ads]
-context_file = "{ctx}"
+context_file = {ctx}
 
 [amazon_ads.accounts.acme]
 upstream = "amazon_ads_acme"
@@ -2159,7 +2178,7 @@ max_cpc_cents = 300
 "#,
         acme_url = acme_srv.url,
         beta_url = beta_srv.url,
-        ctx = ctx_path.to_str().unwrap(),
+        ctx = toml_path(&ctx_path),
     );
     let cfg = parse_config(&toml).expect("two-account config");
     let ads_cfg = cfg.amazon_ads.as_ref().unwrap();

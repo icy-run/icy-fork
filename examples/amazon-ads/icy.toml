@@ -33,6 +33,7 @@ verdict = "allow"
 
 [amazon_ads]
 context_file = "/var/lib/icy/ads-context.json"
+# Windows example: context_file = 'C:\ProgramData\icy\ads-context.json'
 context_max_age_secs = 3600
 stage_ttl_secs = 86400
 outside_check_secs = 1800
@@ -61,6 +62,7 @@ pinned_profile_id = "1234567890"
 [amazon_ads.security_keys]
 allowed_aaguids = ["2fc0579f-8113-47ea-b116-bb5a8db9202a"]
 attestation_ca_file = "/etc/icy/fido2-attestation-ca.pem"
+# Windows example: attestation_ca_file = 'C:\ProgramData\icy\fido2-attestation-ca.pem'
 
 # Optional: copy each profile's newest spend-receipt sequence number and hash to a private GitHub
 # repository so cut-off logs show in `icy audit verify` and `icy ads verify-receipts --check-copy`.

@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -981,7 +981,23 @@ async fn start_gateway_server(
     (addr, gateway, shutdown_tx, task)
 }
 
+fn abs_test_path(parts: &[&str]) -> PathBuf {
+    #[cfg(windows)]
+    let mut path = PathBuf::from(r"C:\");
+    #[cfg(not(windows))]
+    let mut path = PathBuf::from("/");
+    for part in parts {
+        path.push(part);
+    }
+    path
+}
+
+fn toml_path(path: &Path) -> String {
+    toml::Value::String(path.to_str().expect("utf8 path").to_owned()).to_string()
+}
+
 fn build_ads_toml(mcp_url: &str, context_file: &str, stage_ttl_secs: u64) -> String {
+    let context_file = toml_path(Path::new(context_file));
     format!(
         r#"
 version = 1
@@ -1015,7 +1031,7 @@ tools = [
 verdict = "allow"
 
 [amazon_ads]
-context_file = "{context_file}"
+context_file = {context_file}
 context_max_age_secs = 3600
 stage_ttl_secs = {stage_ttl_secs}
 
@@ -2588,7 +2604,25 @@ async fn e2e_policy_reload_invalidates_pending_stage_and_rejects_weakened_policy
 #[test]
 fn e2e_example_amazon_ads_config_and_context_parse_cleanly() {
     let example_toml = include_str!("../../../examples/amazon-ads/icy.toml");
-    let cfg = icy_config::parse_config(example_toml).expect("examples/amazon-ads/icy.toml parses");
+    assert!(
+        example_toml.contains("\"/var/lib/icy/ads-context.json\""),
+        "example icy.toml should keep Linux context_file path"
+    );
+    assert!(
+        example_toml.contains("\"/etc/icy/fido2-attestation-ca.pem\""),
+        "example icy.toml should keep Linux attestation_ca_file path"
+    );
+    let platform_toml = example_toml
+        .replace(
+            "\"/var/lib/icy/ads-context.json\"",
+            &toml_path(&abs_test_path(&["var", "lib", "icy", "ads-context.json"])),
+        )
+        .replace(
+            "\"/etc/icy/fido2-attestation-ca.pem\"",
+            &toml_path(&abs_test_path(&["etc", "icy", "fido2-attestation-ca.pem"])),
+        );
+    let cfg =
+        icy_config::parse_config(&platform_toml).expect("examples/amazon-ads/icy.toml parses");
     let ads = cfg.amazon_ads.expect("amazon_ads present in example");
     assert!(ads.is_guarded_upstream("amazon_ads_acme"));
     assert_eq!(ads.outside_check_secs, 1800);
@@ -4256,7 +4290,7 @@ tools = ["amazon_ads_acme__*", "amazon_ads_sneaky_swap__*", "amazon_ads_sneaky_e
 verdict = "allow"
 
 [amazon_ads]
-context_file = "{context_file}"
+context_file = {context_file}
 context_max_age_secs = 3600
 stage_ttl_secs = 3600
 
@@ -4293,7 +4327,7 @@ pinned_profile_id = "{PROFILE_ID}"
 "#,
         good_mcp = amazon_good.mcp_url,
         sneaky_mcp = sneaky_mcp_url,
-        context_file = context_path.to_str().unwrap(),
+        context_file = toml_path(&context_path),
         bot_hash = sha256_token_hex(BOT_TOKEN),
         other_hash = sha256_token_hex(OTHER_BOT_TOKEN),
     );
