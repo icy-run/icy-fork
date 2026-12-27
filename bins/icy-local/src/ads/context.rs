@@ -6,6 +6,9 @@
 //! future timestamps, stale snapshots, negative counters, or missing profile/entity records.
 
 use std::fmt;
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,7 +20,6 @@ use icy_guard::{
     CampaignRetailState, GuardError, MAX_SAFE_JCS_INT, RetailContextSnapshot, RetailContextSource,
     TargetRetailState,
 };
-use tokio::io::AsyncReadExt;
 
 /// Upper bound on `[amazon_ads].context_file` size read into memory (16 MiB).
 pub const MAX_CONTEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -71,49 +73,16 @@ impl FileRetailContextSource {
     }
 
     /// Reads, parses, and freshness-checks the retail context snapshot from disk.
+    ///
+    /// Rejects symlinks, non-regular files, and oversized files fail-closed (using `O_NOFOLLOW`
+    /// and `(dev, ino)` `fstat` verification on Unix to close symlink TOCTOU races).
     pub async fn load_snapshot(&self) -> Result<RetailContextSnapshot, GuardError> {
-        let meta = tokio::fs::metadata(&self.path).await.map_err(|err| {
-            GuardError::RetailContext(format!(
-                "failed to stat retail context file '{}': {}",
-                self.path.display(),
-                err.kind()
-            ))
-        })?;
-        if !meta.is_file() {
-            return Err(GuardError::RetailContext(format!(
-                "retail context path '{}' is not a regular file",
-                self.path.display()
-            )));
-        }
-        if meta.len() > MAX_CONTEXT_FILE_BYTES {
-            return Err(GuardError::RetailContext(format!(
-                "retail context file exceeds maximum allowed size ({MAX_CONTEXT_FILE_BYTES} bytes)"
-            )));
-        }
-
-        let file = tokio::fs::File::open(&self.path).await.map_err(|err| {
-            GuardError::RetailContext(format!(
-                "failed to open retail context file '{}': {}",
-                self.path.display(),
-                err.kind()
-            ))
-        })?;
-
-        let mut buf = Vec::new();
-        let mut reader = file.take(MAX_CONTEXT_FILE_BYTES + 1);
-        reader.read_to_end(&mut buf).await.map_err(|err| {
-            GuardError::RetailContext(format!(
-                "failed to read retail context file '{}': {}",
-                self.path.display(),
-                err.kind()
-            ))
-        })?;
-
-        if buf.len() as u64 > MAX_CONTEXT_FILE_BYTES {
-            return Err(GuardError::RetailContext(format!(
-                "retail context file exceeds maximum allowed size ({MAX_CONTEXT_FILE_BYTES} bytes)"
-            )));
-        }
+        let path = self.path.clone();
+        let buf = tokio::task::spawn_blocking(move || read_regular_context_file(&path))
+            .await
+            .map_err(|err| {
+                GuardError::RetailContext(format!("failed to join retail context read task: {err}"))
+            })??;
 
         let raw = String::from_utf8(buf).map_err(|_| {
             GuardError::RetailContext("retail context file is not valid UTF-8".to_owned())
@@ -222,6 +191,109 @@ impl RetailContextSource for FileRetailContextSource {
     }
 }
 
+fn read_regular_context_file(path: &Path) -> Result<Vec<u8>, GuardError> {
+    let lstat = std::fs::symlink_metadata(path).map_err(|err| {
+        GuardError::RetailContext(format!(
+            "failed to stat retail context file '{}': {}",
+            path.display(),
+            err.kind()
+        ))
+    })?;
+    if lstat.file_type().is_symlink() {
+        return Err(GuardError::RetailContext(format!(
+            "refusing to read symlink retail context file '{}'",
+            path.display()
+        )));
+    }
+    if !lstat.is_file() {
+        return Err(GuardError::RetailContext(format!(
+            "retail context path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if lstat.len() > MAX_CONTEXT_FILE_BYTES {
+        return Err(GuardError::RetailContext(format!(
+            "retail context file exceeds maximum allowed size ({MAX_CONTEXT_FILE_BYTES} bytes)"
+        )));
+    }
+
+    #[cfg(unix)]
+    let file = {
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|err| {
+            if err == rustix::io::Errno::LOOP {
+                GuardError::RetailContext(format!(
+                    "refusing to open symlink retail context file '{}'",
+                    path.display()
+                ))
+            } else {
+                GuardError::RetailContext(format!(
+                    "failed to open retail context file '{}': {err}",
+                    path.display()
+                ))
+            }
+        })?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).map_err(|err| {
+        GuardError::RetailContext(format!(
+            "failed to open retail context file '{}': {}",
+            path.display(),
+            err.kind()
+        ))
+    })?;
+
+    let fmeta = file.metadata().map_err(|err| {
+        GuardError::RetailContext(format!(
+            "failed to fstat retail context file '{}': {}",
+            path.display(),
+            err.kind()
+        ))
+    })?;
+    if !fmeta.is_file() {
+        return Err(GuardError::RetailContext(format!(
+            "retail context path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if fmeta.dev() != lstat.dev() || fmeta.ino() != lstat.ino() {
+        return Err(GuardError::RetailContext(format!(
+            "retail context file '{}' changed concurrently during open",
+            path.display()
+        )));
+    }
+    if fmeta.len() > MAX_CONTEXT_FILE_BYTES {
+        return Err(GuardError::RetailContext(format!(
+            "retail context file exceeds maximum allowed size ({MAX_CONTEXT_FILE_BYTES} bytes)"
+        )));
+    }
+
+    let mut buf = Vec::new();
+    let mut reader = file.take(MAX_CONTEXT_FILE_BYTES + 1);
+    reader.read_to_end(&mut buf).map_err(|err| {
+        GuardError::RetailContext(format!(
+            "failed to read retail context file '{}': {}",
+            path.display(),
+            err.kind()
+        ))
+    })?;
+    if buf.len() as u64 > MAX_CONTEXT_FILE_BYTES {
+        return Err(GuardError::RetailContext(format!(
+            "retail context file exceeds maximum allowed size ({MAX_CONTEXT_FILE_BYTES} bytes)"
+        )));
+    }
+    Ok(buf)
+}
+
 fn validate_context_path(path: &Path) -> Result<(), GuardError> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() || raw.contains('\0') {
@@ -242,4 +314,40 @@ fn validate_context_path(path: &Path) -> Result<(), GuardError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod review_tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn review_retail_context_rejects_symlink_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real-ctx.json");
+        let link = dir.path().join("link-ctx.json");
+        let now = Utc::now();
+        let body = serde_json::json!({
+            "as_of": now.to_rfc3339(),
+            "profiles": {
+                "123": {
+                    "campaigns": { "camp-1": { "min_asin_days_of_supply": 30, "has_buy_box": true } },
+                    "targets": {}
+                }
+            }
+        });
+        std::fs::write(&real, body.to_string()).unwrap();
+        symlink(&real, &link).unwrap();
+
+        let src = FileRetailContextSource::with_clock(link, 3600, move || now).unwrap();
+        let err = src
+            .load_snapshot()
+            .await
+            .expect_err("symlink retail context_file must be refused fail-closed");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("symlink"),
+            "unexpected error: {err}"
+        );
+    }
 }
