@@ -12,6 +12,7 @@
 //!   numbers BEFORE checking or consuming TOTP, with UI & CLI gating and auto increases preserved.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -43,8 +44,8 @@ use icy_local::ads::usb::{
 use icy_local::ads::{AdsGatewayOptions, AdsService};
 use icy_local::ingress::sha256_token_hex;
 use icy_local::{
-    Cli, DeviceKeyPair, FreezeLatch, Gateway, GatewayOptions, ServerConfig, execute_cli,
-    serve_on_listener,
+    Cli, DEVICE_KEY_FILENAME, DeviceKeyPair, FreezeLatch, Gateway, GatewayOptions,
+    SPEND_RECEIPT_KEY_FILENAME, ServerConfig, SpendReceiptKeyPair, execute_cli, serve_on_listener,
 };
 use icy_store_sqlite::SqliteStore;
 use p256::ecdsa::signature::Signer as _;
@@ -677,6 +678,37 @@ fn write_context_file(path: &Path, campaign_ids: &[&str], target_ids: &[&str]) {
         }
     });
     std::fs::write(path, serde_json::to_string_pretty(&doc).unwrap()).expect("write context");
+}
+
+/// Copies a key/state file to `dst` with owner-only permissions on every platform,
+/// using `icy-sandbox`'s Windows private-file creator on Windows and `0600` on Unix.
+fn copy_private_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(src)?;
+    #[cfg(windows)]
+    let mut out = icy_sandbox::win_handle::create_private_file(dst)?;
+    #[cfg(not(windows))]
+    let mut out = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(dst)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file
+    };
+    if let Err(err) = out.write_all(&bytes).and_then(|()| out.sync_all()) {
+        drop(out);
+        let _ = std::fs::remove_file(dst);
+        return Err(err);
+    }
+    Ok(())
 }
 
 struct RunningGateway {
@@ -1581,7 +1613,8 @@ async fn e2e_item_b_two_separate_services_on_one_db_file_enforce_24h_limits_unde
     for entry in std::fs::read_dir(&home_a).expect("read home_a") {
         let entry = entry.expect("dir entry");
         if entry.path().is_file() {
-            std::fs::copy(entry.path(), home_b.join(entry.file_name())).expect("copy key file");
+            copy_private_file(&entry.path(), &home_b.join(entry.file_name()))
+                .expect("copy key file");
         }
     }
     let gw_b =
@@ -1687,7 +1720,8 @@ async fn e2e_item_b_two_separate_services_on_one_db_file_enforce_24h_limits_unde
     for entry in std::fs::read_dir(&home_e1).expect("read home_e1") {
         let entry = entry.expect("dir entry");
         if entry.path().is_file() {
-            std::fs::copy(entry.path(), home_e2.join(entry.file_name())).expect("copy key file");
+            copy_private_file(&entry.path(), &home_e2.join(entry.file_name()))
+                .expect("copy key file");
         }
     }
     let gw_e2 = Arc::new(
@@ -2187,4 +2221,66 @@ async fn e2e_item_e_totp_only_for_decreases_checked_before_consuming_code_and_ui
     );
 
     gw.shutdown().await;
+}
+
+#[test]
+fn copy_private_file_keeps_key_copies_private_and_loadable() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_a = tmp.path().join("home-a");
+    let home_b = tmp.path().join("home-b");
+    std::fs::create_dir_all(&home_b).expect("create home_b");
+
+    let (orig_device, _) =
+        DeviceKeyPair::load_or_generate(&home_a, Some("dev-copy-helper")).expect("device key");
+    let (orig_spend, _) = SpendReceiptKeyPair::load_or_generate(&home_a).expect("spend key");
+
+    for entry in std::fs::read_dir(&home_a).expect("read home_a") {
+        let entry = entry.expect("dir entry");
+        if entry.path().is_file() {
+            copy_private_file(&entry.path(), &home_b.join(entry.file_name()))
+                .expect("copy key file");
+        }
+    }
+
+    let copied_device =
+        DeviceKeyPair::load_from_dir(&home_b).expect("copied device key must remain private");
+    assert_eq!(copied_device.device_id(), orig_device.device_id());
+    assert_eq!(copied_device.public_key_hex(), orig_device.public_key_hex());
+
+    let copied_spend =
+        SpendReceiptKeyPair::load_from_dir(&home_b).expect("copied spend key must remain private");
+    assert_eq!(copied_spend.key_id(), orig_spend.key_id());
+    assert_eq!(
+        copied_spend.public_key_b64url(),
+        orig_spend.public_key_b64url()
+    );
+
+    for name in [DEVICE_KEY_FILENAME, SPEND_RECEIPT_KEY_FILENAME] {
+        let copied_path = home_b.join(name);
+        #[cfg(windows)]
+        {
+            let file = std::fs::File::open(&copied_path).expect("open copied key");
+            assert!(
+                icy_sandbox::win_handle::is_restricted_to_owner(&file).expect("check acl"),
+                "{name} must be restricted to owner on Windows"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&copied_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{name} must have mode 0600 on Unix");
+        }
+    }
+
+    let dup_err = copy_private_file(
+        &home_a.join(DEVICE_KEY_FILENAME),
+        &home_b.join(DEVICE_KEY_FILENAME),
+    )
+    .expect_err("copy_private_file must refuse to overwrite an existing destination");
+    assert_eq!(dup_err.kind(), std::io::ErrorKind::AlreadyExists);
 }
