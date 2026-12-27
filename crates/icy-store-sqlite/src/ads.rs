@@ -2200,24 +2200,29 @@ impl SqliteStore {
         Ok(changed == 1)
     }
 
-    /// Permanently revokes an active FIDO2 credential (the row is kept for offline verification of
+    /// Permanently revokes an active FIDO2 credential and writes the updated external removal seal
+    /// in the same `BEGIN IMMEDIATE` transaction (the row is kept for offline verification of
     /// historical receipts and cannot be unrevoked or deleted).
     pub async fn revoke_fido2_credential(
         &self,
         credential_id_b64url: &str,
-        now: DateTime<Utc>,
+        revoked_at_utc: &str,
+        revoked_seal: &str,
     ) -> Result<bool, StoreError> {
         require_non_empty("credential_id_b64url", credential_id_b64url)?;
-        let now_str = format_rfc3339_nanos(now);
+        require_non_empty("revoked_at_utc", revoked_at_utc)?;
+        parse_rfc3339_utc(revoked_at_utc)?;
+        require_non_empty("revoked_seal", revoked_seal)?;
 
         let mut tx = self.begin_immediate().await?;
         let changed = sqlx::query(
             "UPDATE fido2_credentials \
-             SET revoked_at_utc = ?2 \
+             SET revoked_at_utc = ?2, seal = ?3 \
              WHERE credential_id_b64url = ?1 AND revoked_at_utc IS NULL",
         )
         .bind(credential_id_b64url)
-        .bind(&now_str)
+        .bind(revoked_at_utc)
+        .bind(revoked_seal)
         .execute(&mut *tx)
         .await?
         .rows_affected();

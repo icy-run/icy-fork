@@ -37,9 +37,10 @@ use icy_guard::fido2::{
 };
 use icy_guard::{
     AmazonAdsClient, CampaignBidSettings, CampaignRetailState, FIDO2_RP_ID, Fido2CredentialRecord,
-    GuardError, LiveCampaignBudget, LiveTargetBid, NoncePurpose, PolicyError, PolicyTier,
-    PolicyTierVerifier, RetailContextSource, TargetRetailState, UpstreamWriteOutcome,
-    UpstreamWriteResult, compute_unfreeze_signing_digest, sha256_32, sha256_hex,
+    GuardError, IssuedNonceRecord, LiveCampaignBudget, LiveTargetBid, NoncePurpose, PolicyError,
+    PolicyTier, PolicyTierVerifier, RetailContextSource, StageStatus, TargetRetailState,
+    UpstreamWriteOutcome, UpstreamWriteResult, compute_approval_signing_digest,
+    compute_unfreeze_signing_digest, sha256_32, sha256_hex,
 };
 use icy_local::ads::changes::{
     AdsAlertDelivery, AdsAlertSink, AttestKeyCandidateFinishBody, CancelChangeBody,
@@ -55,8 +56,8 @@ use icy_local::ads::control::{
 };
 use icy_local::ads::passkey::SecurityKeyTrustConfig;
 use icy_local::ads::service::{
-    AdsGatewayOptions, AdsService, EnrollKeyStartBody, GuardedWriteOutcome, IssueNonceBody,
-    PasskeySealVerifier, SqliteControlStore,
+    AdsGatewayOptions, AdsService, ApproveStageBody, EnrollKeyStartBody, GuardedWriteOutcome,
+    IssueNonceBody, PasskeySealVerifier, SqliteControlStore,
 };
 use icy_local::ads::token::{LwaTokenManager, MapEnvLookup};
 use icy_local::freeze::FreezeLatch;
@@ -65,7 +66,7 @@ use icy_local::server::{ServerConfig, serve_on_listener};
 use icy_local::upstream::UpstreamManager;
 use icy_local::{Gateway, GatewayOptions};
 use icy_store_sqlite::ads_changes::{
-    ChangeNoncePurpose, GovernanceApprovalMode, GovernanceChangeStatus,
+    ChangeNoncePurpose, ChangeNonceRow, GovernanceApprovalMode, GovernanceChangeStatus,
 };
 use icy_store_sqlite::{AuditHmacKey, SqliteStore};
 use p256::ecdsa::signature::Signer as _;
@@ -426,6 +427,7 @@ impl TestHwKey {
             ALLOWED_AAGUID_1,
             &pk_hex,
             &created_at_utc,
+            None,
         );
         store
             .insert_fido2_credential(&Fido2CredentialRecord {
@@ -1269,8 +1271,22 @@ async fn solo_person_24h_wait_alert_restart_lapse_cancel_and_no_alert_warning() 
 
     // Test 7-day lapse after confirmable (T + 24h + 7d = T + 8d) AND no-alert-channel warning persisted.
     // Revoke bob's key directly in test setup to return to 1 person for lapse & cancel checks.
+    let bob_row = store2
+        .get_fido2_credential(&bob.cred_id_b64url)
+        .await
+        .unwrap()
+        .expect("bob credential present");
+    let ready_str = ready_at.to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let bob_revoked_seal = ads_restarted.seal_key().seal_fields(
+        &bob_row.credential_id_b64url,
+        &bob_row.approver_id,
+        &bob_row.aaguid,
+        &bob_row.p256_pubkey_sec1_hex,
+        &bob_row.created_at_utc,
+        Some(&ready_str),
+    );
     store2
-        .revoke_fido2_credential(&bob.cred_id_b64url, ready_at)
+        .revoke_fido2_credential(&bob.cred_id_b64url, &ready_str, &bob_revoked_seal)
         .await
         .unwrap();
     let t1 = ready_at + Duration::seconds(10);
@@ -3113,4 +3129,412 @@ async fn review_governance_proof_before_cvc5_refuses_zero_keys_and_prevalidates_
         GovernanceChangeStatus::Pending,
         "failed ConfigAccept validation MUST leave governance change PENDING, never APPLIED"
     );
+}
+
+#[tokio::test]
+async fn f13_removed_key_with_cleared_revoked_at_and_dropped_triggers_is_refused_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new(0x61);
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, &ca.root_pem).unwrap();
+    let cfg = base_ads_config(&ca_path);
+
+    let store = SqliteStore::open_in_memory().await.unwrap();
+    let device = DeviceKeyPair::generate("dev-f13");
+    let client = Arc::new(MockAdsClient::new(10_000, 100));
+    let ads = start_service(
+        dir.path(),
+        store.clone(),
+        &device,
+        cfg,
+        Arc::clone(&client) as Arc<dyn AmazonAdsClient>,
+        Some(Arc::new(RecordingAlertSink::default())),
+        Some(Arc::new(AlwaysAllowFixedVerifier)),
+    )
+    .await;
+
+    let now = Utc::now();
+    let alice = TestHwKey::new("alice", "cred-f13-alice", 61);
+    let bob = TestHwKey::new("bob", "cred-f13-bob", 62);
+    let carol = TestHwKey::new("carol", "cred-f13-carol", 63);
+    alice.seed_in_db(&store, &ads, now).await;
+    bob.seed_in_db(&store, &ads, now).await;
+    carol.seed_in_db(&store, &ads, now).await;
+
+    // Confirm sign_count is NOT part of the seal: advancing Alice's counter leaves her seal valid.
+    let alice_seal_before = store
+        .get_fido2_credential(&alice.cred_id_b64url)
+        .await
+        .unwrap()
+        .unwrap()
+        .seal;
+    assert!(
+        store
+            .advance_fido2_sign_count(&alice.cred_id_b64url, 1)
+            .await
+            .unwrap()
+    );
+    *alice.counter.lock().unwrap() = 1;
+    let alice_after_counter = store
+        .get_fido2_credential(&alice.cred_id_b64url)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alice_after_counter.sign_count, 1);
+    assert_eq!(alice_after_counter.seal, alice_seal_before);
+    assert!(
+        ads.seal_key().verify_record(&alice_after_counter),
+        "advancing sign_count must not invalidate the credential seal"
+    );
+
+    // 1. Remove Bob's key cleanly via real two-person governance (Alice proposes, Carol confirms).
+    let revoke_bob = GovernanceProposalPayload::KeyRevoke {
+        credential_id_b64url: bob.cred_id_b64url.clone(),
+        target_approver_id: "bob".to_owned(),
+    };
+    let (_, rev_bob_hash, _) = compute_proposal_jcs_and_hash(&revoke_bob).unwrap();
+    let n_rev_1 = issue_change_nonce(
+        &ads,
+        ChangeNoncePurpose::ChangeApprove,
+        &rev_bob_hash,
+        None,
+        "alice",
+        now,
+    )
+    .await;
+    let rev_chg = ads
+        .propose_governance_change_at(
+            ProposeChangeBody::KeyRevoke {
+                credential_id_b64url: bob.cred_id_b64url.clone(),
+                use_timelock: false,
+                proof: alice.sign_change_approve(&rev_bob_hash, &n_rev_1),
+            },
+            now,
+        )
+        .await
+        .expect("propose bob revocation");
+    let n_rev_2 = issue_change_nonce(
+        &ads,
+        ChangeNoncePurpose::ChangeApprove,
+        &rev_bob_hash,
+        Some(&rev_chg.change_id),
+        "carol",
+        now,
+    )
+    .await;
+    let rev_done = ads
+        .confirm_governance_change_at(
+            &rev_chg.change_id,
+            ConfirmChangeBody {
+                proof: carol.sign_change_approve(&rev_bob_hash, &n_rev_2),
+            },
+            now,
+        )
+        .await
+        .expect("confirm bob revocation");
+    assert!(matches!(
+        rev_done,
+        ConfirmedGovernanceOutcome::KeyRevoked { .. }
+    ));
+
+    // Legitimately revoked key row stays readable & seal-valid for historical key listing/export.
+    let bob_revoked_row = store
+        .get_fido2_credential(&bob.cred_id_b64url)
+        .await
+        .unwrap()
+        .expect("bob row retained");
+    assert!(bob_revoked_row.revoked_at_utc.is_some());
+    assert_eq!(ads.list_enrolled_keys().await.expect("list keys").len(), 3);
+
+    // Stage a budget increase (+50%: $100 -> $150) and create a pending key-change proposal
+    // BEFORE tampering so we can test both proposing and confirming key changes.
+    let staged = ads
+        .handle_guarded_write(
+            Uuid::now_v7(),
+            "sess-f13",
+            "ppc-bot",
+            "amazon_ads_acme",
+            "campaign_management-update_campaign_budget",
+            &budget_args_map("camp-1", 150.0),
+        )
+        .await;
+    let stage_id = match staged {
+        GuardedWriteOutcome::Staged { stage_id, .. } => stage_id.to_string(),
+        other => panic!("expected staged budget increase, got {other:?}"),
+    };
+    let stage_row = store
+        .get_stage_outbox(&stage_id)
+        .await
+        .unwrap()
+        .expect("stage row");
+    let challenge_32: [u8; 32] = hex::decode(&stage_row.challenge_sha256)
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    // Alice proposes revoking Carol (pending second person confirmation).
+    let revoke_carol = GovernanceProposalPayload::KeyRevoke {
+        credential_id_b64url: carol.cred_id_b64url.clone(),
+        target_approver_id: "carol".to_owned(),
+    };
+    let (_, rev_carol_hash, _) = compute_proposal_jcs_and_hash(&revoke_carol).unwrap();
+    let n_carol_1 = issue_change_nonce(
+        &ads,
+        ChangeNoncePurpose::ChangeApprove,
+        &rev_carol_hash,
+        None,
+        "alice",
+        now,
+    )
+    .await;
+    let pending_key_change = ads
+        .propose_governance_change_at(
+            ProposeChangeBody::KeyRevoke {
+                credential_id_b64url: carol.cred_id_b64url.clone(),
+                use_timelock: false,
+                proof: alice.sign_change_approve(&rev_carol_hash, &n_carol_1),
+            },
+            now,
+        )
+        .await
+        .expect("propose carol revocation");
+
+    // Freeze Ads before the DB attack so we can test unfreezing with the resurrected key.
+    ads.freeze_ads("test:f13", now).await.expect("freeze ads");
+    assert!(store.get_ads_runtime_freeze().await.unwrap().global_freeze);
+
+    // 2. Attack: drop all triggers on fido2_credentials and clear Bob's revoked_at_utc directly.
+    for trigger in [
+        "trg_fido2_credentials_immutable_key",
+        "trg_fido2_credentials_no_unrevoke",
+        "trg_fido2_credentials_monotonic_count",
+        "trg_fido2_credentials_no_delete",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER IF EXISTS {trigger}"
+        )))
+        .execute(store.pool())
+        .await
+        .expect("drop trigger");
+    }
+    sqlx::query(
+        "UPDATE fido2_credentials SET revoked_at_utc = NULL WHERE credential_id_b64url = ?1",
+    )
+    .bind(&bob.cred_id_b64url)
+    .execute(store.pool())
+    .await
+    .expect("clear revoked_at_utc directly");
+    assert!(
+        store
+            .get_fido2_credential(&bob.cred_id_b64url)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at_utc
+            .is_none()
+    );
+
+    // 3a. APPROVING a staged item with Bob's resurrected key MUST be refused (nonce + direct proof).
+    assert!(
+        ads.issue_nonce(IssueNonceBody {
+            purpose: NoncePurpose::StageApprove,
+            subject: stage_id.clone(),
+            approver_id: "bob".to_owned(),
+            policy_src_sha256: None,
+        })
+        .await
+        .is_err(),
+        "removed key with cleared revoked_at_utc must not be issued an approval nonce"
+    );
+    let injected_stage_nonce = [0x71u8; 32];
+    let injected_stage_nonce_b64 = URL_SAFE_NO_PAD.encode(injected_stage_nonce);
+    store
+        .insert_issued_nonce(&IssuedNonceRecord {
+            nonce_b64url: injected_stage_nonce_b64.clone(),
+            purpose: NoncePurpose::StageApprove,
+            subject: stage_id.clone(),
+            approver_id: "bob".to_owned(),
+            created_at_utc: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires_at_utc: (now + Duration::minutes(5)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            used_at_utc: None,
+        })
+        .await
+        .expect("inject stage nonce");
+    let stage_digest = compute_approval_signing_digest(&challenge_32, &injected_stage_nonce);
+    let (stage_ad, stage_sig) = bob.sign_ctap2_digest(&stage_digest);
+    assert!(
+        ads.approve_stage(
+            &stage_id,
+            ApproveStageBody::Ctap2 {
+                approver_id: Some("bob".to_owned()),
+                credential_id_b64url: bob.cred_id_b64url.clone(),
+                authenticator_data_b64url: stage_ad,
+                signature_b64url: stage_sig,
+                nonce_b64url: injected_stage_nonce_b64,
+            },
+        )
+        .await
+        .is_err(),
+        "removed key with cleared revoked_at_utc must be refused when approving a stage item"
+    );
+    assert_eq!(*client.writes_sent.lock().unwrap(), 0);
+    assert_eq!(
+        store
+            .get_stage_outbox(&stage_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        StageStatus::Pending
+    );
+
+    // 3b. UNFREEZING with Bob's resurrected key MUST be refused (nonce + direct proof).
+    assert!(
+        ads.issue_nonce(IssueNonceBody {
+            purpose: NoncePurpose::ControlUnfreeze,
+            subject: "global_freeze".to_owned(),
+            approver_id: "bob".to_owned(),
+            policy_src_sha256: None,
+        })
+        .await
+        .is_err(),
+        "removed key with cleared revoked_at_utc must not be issued an unfreeze nonce"
+    );
+    let injected_unfreeze_nonce = [0x72u8; 32];
+    let injected_unfreeze_nonce_b64 = URL_SAFE_NO_PAD.encode(injected_unfreeze_nonce);
+    store
+        .insert_issued_nonce(&IssuedNonceRecord {
+            nonce_b64url: injected_unfreeze_nonce_b64.clone(),
+            purpose: NoncePurpose::ControlUnfreeze,
+            subject: "global_freeze".to_owned(),
+            approver_id: "bob".to_owned(),
+            created_at_utc: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires_at_utc: (now + Duration::minutes(5)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            used_at_utc: None,
+        })
+        .await
+        .expect("inject unfreeze nonce");
+    let unfreeze_digest = compute_unfreeze_signing_digest(&injected_unfreeze_nonce);
+    let (unf_ad, unf_sig) = bob.sign_ctap2_digest(&unfreeze_digest);
+    assert!(
+        ads.unfreeze_ads(&UnfreezeControlRequest {
+            nonce_b64url: injected_unfreeze_nonce_b64,
+            approver_id: Some("bob".to_owned()),
+            proof: ControlAuthProof::Ctap2 {
+                credential_id_b64url: bob.cred_id_b64url.clone(),
+                authenticator_data_b64url: unf_ad,
+                signature_b64url: unf_sig,
+            },
+        })
+        .await
+        .is_err(),
+        "removed key with cleared revoked_at_utc must be refused when unfreezing"
+    );
+    assert!(
+        store.get_ads_runtime_freeze().await.unwrap().global_freeze,
+        "global_freeze must remain active after refused unfreeze"
+    );
+
+    // 3c. CHANGING KEYS with Bob's resurrected key MUST be refused (nonce, propose, and confirm).
+    let revoke_alice = GovernanceProposalPayload::KeyRevoke {
+        credential_id_b64url: alice.cred_id_b64url.clone(),
+        target_approver_id: "alice".to_owned(),
+    };
+    let (_, rev_alice_hash, _) = compute_proposal_jcs_and_hash(&revoke_alice).unwrap();
+    assert!(
+        ads.issue_change_nonce_at(
+            &IssueChangeNonceBody {
+                purpose: ChangeNoncePurpose::ChangeApprove,
+                proposal_hash_hex: rev_alice_hash.clone(),
+                change_id: None,
+                approver_id: "bob".to_owned(),
+            },
+            now,
+        )
+        .await
+        .is_err(),
+        "removed key with cleared revoked_at_utc must not be issued a key-change nonce"
+    );
+    let injected_propose_nonce = URL_SAFE_NO_PAD.encode([0x73u8; 32]);
+    store
+        .insert_ads_change_nonce(&ChangeNonceRow {
+            nonce_b64url: injected_propose_nonce.clone(),
+            purpose: ChangeNoncePurpose::ChangeApprove,
+            proposal_hash_hex: rev_alice_hash.clone(),
+            change_id: None,
+            approver_id: "bob".to_owned(),
+            created_at_utc: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires_at_utc: (now + Duration::minutes(5)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            used_at_utc: None,
+        })
+        .await
+        .expect("inject propose nonce");
+    assert!(
+        ads.propose_governance_change_at(
+            ProposeChangeBody::KeyRevoke {
+                credential_id_b64url: alice.cred_id_b64url.clone(),
+                use_timelock: false,
+                proof: bob.sign_change_approve(&rev_alice_hash, &injected_propose_nonce),
+            },
+            now,
+        )
+        .await
+        .is_err(),
+        "removed key with cleared revoked_at_utc must be refused when proposing a key change"
+    );
+
+    let injected_confirm_nonce = URL_SAFE_NO_PAD.encode([0x74u8; 32]);
+    store
+        .insert_ads_change_nonce(&ChangeNonceRow {
+            nonce_b64url: injected_confirm_nonce.clone(),
+            purpose: ChangeNoncePurpose::ChangeApprove,
+            proposal_hash_hex: rev_carol_hash.clone(),
+            change_id: Some(pending_key_change.change_id.clone()),
+            approver_id: "bob".to_owned(),
+            created_at_utc: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires_at_utc: (now + Duration::minutes(5)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            used_at_utc: None,
+        })
+        .await
+        .expect("inject confirm nonce");
+    assert!(
+        ads.confirm_governance_change_at(
+            &pending_key_change.change_id,
+            ConfirmChangeBody {
+                proof: bob.sign_change_approve(&rev_carol_hash, &injected_confirm_nonce),
+            },
+            now,
+        )
+        .await
+        .is_err(),
+        "removed key with cleared revoked_at_utc must be refused when confirming a key change"
+    );
+    assert!(
+        store
+            .get_fido2_credential(&carol.cred_id_b64url)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at_utc
+            .is_none(),
+        "Carol's key must stay active after Bob's tampered confirmation was refused"
+    );
+    assert!(
+        ads.list_enrolled_keys().await.is_err(),
+        "listing keys must fail closed when a row has cleared revoked_at_utc"
+    );
+
+    // 4. Missing or bad seal also fails closed.
+    for bad_seal in ["", &"0".repeat(64)] {
+        sqlx::query("UPDATE fido2_credentials SET seal = ?1 WHERE credential_id_b64url = ?2")
+            .bind(bad_seal)
+            .bind(&bob.cred_id_b64url)
+            .execute(store.pool())
+            .await
+            .expect("write bad seal");
+        assert!(
+            ads.list_enrolled_keys().await.is_err(),
+            "missing/bad seal '{bad_seal}' must fail closed"
+        );
+    }
 }

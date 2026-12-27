@@ -129,8 +129,9 @@ impl CredentialSealKey {
         &self.0
     }
 
-    /// Computes the lowercase 64-char hex HMAC-SHA256 seal over the immutable identity fields of a
-    /// `fido2_credentials` row.
+    /// Computes the lowercase 64-char hex HMAC-SHA256 seal over the sealed fields of a
+    /// `fido2_credentials` row, including its removal state (`revoked_at_utc`) and excluding
+    /// `sign_count`.
     #[must_use]
     pub fn seal_fields(
         &self,
@@ -139,6 +140,7 @@ impl CredentialSealKey {
         aaguid: &str,
         p256_pubkey_sec1_hex: &str,
         created_at_utc: &str,
+        revoked_at_utc: Option<&str>,
     ) -> String {
         let digest = compute_credential_seal_digest(
             credential_id_b64url,
@@ -146,6 +148,7 @@ impl CredentialSealKey {
             aaguid,
             p256_pubkey_sec1_hex,
             created_at_utc,
+            revoked_at_utc,
         );
         hex::encode(hmac_sha256(&self.0, &digest))
     }
@@ -159,10 +162,11 @@ impl CredentialSealKey {
             &record.aaguid,
             &record.p256_pubkey_sec1_hex,
             &record.created_at_utc,
+            record.revoked_at_utc.as_deref(),
         )
     }
 
-    /// Constant-time verification that `record.seal` matches the immutable credential fields.
+    /// Constant-time verification that `record.seal` matches the credential fields and removal state.
     #[must_use]
     pub fn verify_record(&self, record: &Fido2CredentialRecord) -> bool {
         if record.seal.len() != 64 {
@@ -180,6 +184,7 @@ impl CredentialSealKey {
             &record.aaguid,
             &record.p256_pubkey_sec1_hex,
             &record.created_at_utc,
+            record.revoked_at_utc.as_deref(),
         );
         let expected = hmac_sha256(&self.0, &digest);
         bool::from(expected.ct_eq(presented.as_slice()))
@@ -309,13 +314,14 @@ pub trait PasskeyStore: Send + Sync {
         new_sign_count: u32,
     ) -> LocalResult<bool>;
 
-    /// Marks an active credential revoked (`revoked_at_utc = ? WHERE revoked_at_utc IS NULL`).
+    /// Marks an active credential revoked (`revoked_at_utc = ?, seal = ? WHERE revoked_at_utc IS NULL`).
     ///
     /// Returns `Ok(true)` iff exactly one row was updated.
     async fn revoke_credential(
         &self,
         credential_id_b64url: &str,
         revoked_at_utc: &str,
+        revoked_seal: &str,
     ) -> LocalResult<bool>;
 
     /// Persists a freshly issued single-use server nonce in `ads_issued_nonces`.
@@ -1262,6 +1268,11 @@ impl PasskeyManager {
             .await?;
         let mut exclude_ids = Vec::with_capacity(existing.len());
         for cred in &existing {
+            if !self.seal_key.verify_record(cred) {
+                return Err(LocalError::Denied(
+                    "stored hardware security key failed external seal verification".to_owned(),
+                ));
+            }
             if let Ok(raw) = URL_SAFE_NO_PAD.decode(&cred.credential_id_b64url) {
                 exclude_ids.push(raw);
             }
@@ -1476,6 +1487,7 @@ impl PasskeyManager {
             &aaguid_str,
             &p256_pubkey_sec1_hex,
             &created_at_utc,
+            None,
         );
 
         let record = Fido2CredentialRecord {

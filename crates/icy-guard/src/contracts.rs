@@ -2011,10 +2011,12 @@ pub fn compute_key_revoke_signing_digest(
     ))
 }
 
-/// Computes the canonical 32-byte digest over the immutable fields of a `fido2_credentials` row.
+/// Computes the canonical 32-byte digest over the sealed fields of a `fido2_credentials` row,
+/// including its removal state (`revoked_at_utc`) and excluding `sign_count`.
 ///
 /// `icy-local` seals this digest using a key stored outside `icy.db` so an attacker with write
-/// access to SQLite cannot forge or substitute a hardware key row.
+/// access to SQLite cannot forge a hardware key row or restore a removed key by dropping triggers
+/// and clearing `revoked_at_utc`.
 #[must_use]
 pub fn compute_credential_seal_digest(
     credential_id_b64url: &str,
@@ -2022,6 +2024,7 @@ pub fn compute_credential_seal_digest(
     aaguid: &str,
     p256_pubkey_sec1_hex: &str,
     created_at_utc: &str,
+    revoked_at_utc: Option<&str>,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(DOMAIN_ADS_CREDENTIAL_SEAL);
@@ -2034,6 +2037,14 @@ pub fn compute_credential_seal_digest(
     ] {
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field.as_bytes());
+    }
+    match revoked_at_utc {
+        None => hasher.update([0u8]),
+        Some(ts) => {
+            hasher.update([1u8]);
+            hasher.update((ts.len() as u64).to_be_bytes());
+            hasher.update(ts.as_bytes());
+        }
     }
     hasher.finalize().into()
 }
@@ -2411,9 +2422,22 @@ mod tests {
 
     #[test]
     fn credential_seal_digest_is_length_prefixed() {
-        let d1 = compute_credential_seal_digest("ab", "c", "g", "04", "2026-01-01T00:00:00Z");
-        let d2 = compute_credential_seal_digest("a", "bc", "g", "04", "2026-01-01T00:00:00Z");
+        let d1 = compute_credential_seal_digest("ab", "c", "g", "04", "2026-01-01T00:00:00Z", None);
+        let d2 = compute_credential_seal_digest("a", "bc", "g", "04", "2026-01-01T00:00:00Z", None);
+        let d_empty_rev =
+            compute_credential_seal_digest("ab", "c", "g", "04", "2026-01-01T00:00:00Z", Some(""));
+        let d_rev = compute_credential_seal_digest(
+            "ab",
+            "c",
+            "g",
+            "04",
+            "2026-01-01T00:00:00Z",
+            Some("2026-01-02T00:00:00Z"),
+        );
         assert_ne!(d1, d2);
+        assert_ne!(d1, d_empty_rev);
+        assert_ne!(d1, d_rev);
+        assert_ne!(d_empty_rev, d_rev);
     }
 
     #[test]

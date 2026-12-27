@@ -80,12 +80,18 @@ impl SqliteControlStore {
         .expect("insert fido2 credential");
     }
 
-    async fn revoke_credential(&self, credential_id_b64url: &str, revoked_at_utc: &str) {
+    async fn revoke_credential(
+        &self,
+        credential_id_b64url: &str,
+        revoked_at_utc: &str,
+        revoked_seal: &str,
+    ) {
         sqlx::query(
-            "UPDATE fido2_credentials SET revoked_at_utc = ?2 WHERE credential_id_b64url = ?1",
+            "UPDATE fido2_credentials SET revoked_at_utc = ?2, seal = ?3 WHERE credential_id_b64url = ?1",
         )
         .bind(credential_id_b64url)
         .bind(revoked_at_utc)
+        .bind(revoked_seal)
         .execute(self.store.pool())
         .await
         .expect("revoke credential");
@@ -413,6 +419,7 @@ impl SoftwareHardwareKey {
             &aaguid,
             &pubkey_hex,
             &created_at,
+            None,
         );
         Fido2CredentialRecord {
             credential_id_b64url: cred_id_b64,
@@ -927,11 +934,12 @@ async fn hardware_unfreeze_rejects_old_proofs_counter0_replays_tampered_keys_and
     assert!(matches!(seal_err, ControlError::CredentialSealInvalid));
 
     // Revoked hardware key is refused.
+    let revoked_at = (now + Duration::seconds(14)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut rev_rec = key_zero.to_sealed_record(&cred_sealer);
+    rev_rec.revoked_at_utc = Some(revoked_at.clone());
+    let revoked_seal = cred_sealer.seal_record(&rev_rec);
     store
-        .revoke_credential(
-            &key_zero.credential_id_b64url(),
-            &(now + Duration::seconds(14)).to_rfc3339_opts(SecondsFormat::Secs, true),
-        )
+        .revoke_credential(&key_zero.credential_id_b64url(), &revoked_at, &revoked_seal)
         .await;
     let rev_nonce = control
         .issue_unfreeze_nonce("alice", now)
@@ -2311,6 +2319,7 @@ fn review_hmac_credential_sealer_matches_credential_seal_key() {
         "aaguid-1",
         "04abcd",
         "2026-01-01T00:00:00Z",
+        None,
     );
     let s2 = passkey_sealer.seal_fields(
         "cred-1",
@@ -2318,9 +2327,28 @@ fn review_hmac_credential_sealer_matches_credential_seal_key() {
         "aaguid-1",
         "04abcd",
         "2026-01-01T00:00:00Z",
+        None,
     );
     assert_eq!(
         s1, s2,
         "HmacCredentialSealer::from_device_key and CredentialSealKey::from_device_key must derive the identical seal"
     );
+    let r1 = ctrl_sealer.seal_fields(
+        "cred-1",
+        "alice",
+        "aaguid-1",
+        "04abcd",
+        "2026-01-01T00:00:00Z",
+        Some("2026-01-02T00:00:00Z"),
+    );
+    let r2 = passkey_sealer.seal_fields(
+        "cred-1",
+        "alice",
+        "aaguid-1",
+        "04abcd",
+        "2026-01-01T00:00:00Z",
+        Some("2026-01-02T00:00:00Z"),
+    );
+    assert_eq!(r1, r2);
+    assert_ne!(s1, r1);
 }

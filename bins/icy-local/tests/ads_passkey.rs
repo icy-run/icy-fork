@@ -280,13 +280,15 @@ impl PasskeyStore for SqliteTestPasskeyStore {
         &self,
         credential_id_b64url: &str,
         revoked_at_utc: &str,
+        revoked_seal: &str,
     ) -> LocalResult<bool> {
         let res = sqlx::query(
             "UPDATE fido2_credentials \
-             SET revoked_at_utc = ?1 \
-             WHERE credential_id_b64url = ?2 AND revoked_at_utc IS NULL",
+             SET revoked_at_utc = ?1, seal = ?2 \
+             WHERE credential_id_b64url = ?3 AND revoked_at_utc IS NULL",
         )
         .bind(revoked_at_utc)
+        .bind(revoked_seal)
         .bind(credential_id_b64url)
         .execute(self.pool())
         .await
@@ -1397,7 +1399,8 @@ async fn enrolment_and_revocation_authorization_rules_and_bootstrap_race() {
     let (dir, store) = SqliteTestPasskeyStore::open_temp().await;
     let ca = TestAttestationCa::new(20, "Test Root CA");
     let leaf_key = P256SigningKey::from_bytes(&[21u8; 32].into()).expect("leaf key");
-    let (mgr, _) = setup_manager(&ca, &dir);
+    let (mgr, device_key) = setup_manager(&ca, &dir);
+    let seal_key = CredentialSealKey::from_device_key(&device_key);
     let now = Utc::now();
     let aaguid = Uuid::parse_str(ALLOWED_AAGUID).expect("uuid");
 
@@ -1608,9 +1611,22 @@ async fn enrolment_and_revocation_authorization_rules_and_bootstrap_race() {
     );
 
     // Simulate governance-approved revocation at the store layer to verify triggers & enforcement.
+    let revoked_at = now.to_rfc3339();
+    let bob_revoked_seal = seal_key.seal_fields(
+        &bob_rec.credential_id_b64url,
+        &bob_rec.approver_id,
+        &bob_rec.aaguid,
+        &bob_rec.p256_pubkey_sec1_hex,
+        &bob_rec.created_at_utc,
+        Some(&revoked_at),
+    );
     assert!(
         store
-            .revoke_credential(&bob_rec.credential_id_b64url, &now.to_rfc3339())
+            .revoke_credential(
+                &bob_rec.credential_id_b64url,
+                &revoked_at,
+                &bob_revoked_seal
+            )
             .await
             .expect("revoke in store")
     );

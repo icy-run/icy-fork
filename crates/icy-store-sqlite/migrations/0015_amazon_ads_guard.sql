@@ -177,8 +177,20 @@ BEFORE UPDATE ON fido2_credentials
 WHEN NEW.approver_id IS NOT OLD.approver_id
     OR NEW.aaguid IS NOT OLD.aaguid
     OR NEW.p256_pubkey_sec1_hex IS NOT OLD.p256_pubkey_sec1_hex
-    OR NEW.seal IS NOT OLD.seal
     OR NEW.created_at_utc IS NOT OLD.created_at_utc
+    OR (
+        NEW.seal IS NOT OLD.seal
+        AND NOT (OLD.revoked_at_utc IS NULL AND NEW.revoked_at_utc IS NOT NULL)
+    )
+    OR (
+        OLD.revoked_at_utc IS NULL
+        AND NEW.revoked_at_utc IS NOT NULL
+        AND (NEW.seal IS OLD.seal OR length(NEW.seal) = 0)
+    )
+    OR (
+        OLD.revoked_at_utc IS NOT NULL
+        AND NEW.revoked_at_utc IS NOT OLD.revoked_at_utc
+    )
 BEGIN
     SELECT RAISE(ABORT, 'fido2 credential identity and public key are immutable');
 END;

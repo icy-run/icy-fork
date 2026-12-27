@@ -670,6 +670,7 @@ impl SoftwareHardwareKey {
             TEST_AAGUID,
             &self.pubkey_sec1_hex,
             &created_at,
+            None,
         );
         store
             .insert_fido2_credential(&Fido2CredentialRecord {

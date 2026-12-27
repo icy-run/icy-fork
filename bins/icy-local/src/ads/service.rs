@@ -153,11 +153,11 @@ impl PasskeyStore for SqlitePasskeyStore {
         &self,
         credential_id_b64url: &str,
         revoked_at_utc: &str,
+        revoked_seal: &str,
     ) -> LocalResult<bool> {
-        let now = parse_rfc3339_utc(revoked_at_utc)?;
         Ok(self
             .0
-            .revoke_fido2_credential(credential_id_b64url, now)
+            .revoke_fido2_credential(credential_id_b64url, revoked_at_utc, revoked_seal)
             .await?)
     }
 

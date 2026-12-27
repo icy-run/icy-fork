@@ -1378,16 +1378,18 @@ async fn fido2_credentials_lifecycle_counter_rules_and_triggers() {
     assert!(!store.advance_fido2_sign_count("cred-1", 42).await.unwrap());
     assert!(!store.advance_fido2_sign_count("unknown", 1).await.unwrap());
 
-    // Revoking cred-2 (still at sign_count=0) blocks even 0->0 and higher counters.
+    // Revoking cred-2 (still at sign_count=0) updates seal atomically and blocks even 0->0 and higher counters.
+    let revoked_seal = "feedface0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    let revoked_ts = fmt_ts(t0 + Duration::seconds(5));
     assert!(
         store
-            .revoke_fido2_credential("cred-2", t0 + Duration::seconds(5))
+            .revoke_fido2_credential("cred-2", &revoked_ts, revoked_seal)
             .await
             .unwrap()
     );
     assert!(
         !store
-            .revoke_fido2_credential("cred-2", t0 + Duration::seconds(6))
+            .revoke_fido2_credential("cred-2", &fmt_ts(t0 + Duration::seconds(6)), revoked_seal)
             .await
             .unwrap()
     );
@@ -1398,15 +1400,16 @@ async fn fido2_credentials_lifecycle_counter_rules_and_triggers() {
             .unwrap()
             .is_none()
     );
-    assert!(
-        store
-            .get_fido2_credential("cred-2")
-            .await
-            .unwrap()
-            .expect("revoked row retained")
-            .revoked_at_utc
-            .is_some()
+    let revoked_row = store
+        .get_fido2_credential("cred-2")
+        .await
+        .unwrap()
+        .expect("revoked row retained");
+    assert_eq!(
+        revoked_row.revoked_at_utc.as_deref(),
+        Some(revoked_ts.as_str())
     );
+    assert_eq!(revoked_row.seal, revoked_seal);
     assert!(!store.advance_fido2_sign_count("cred-2", 0).await.unwrap());
     assert!(!store.advance_fido2_sign_count("cred-2", 10).await.unwrap());
 
@@ -1424,7 +1427,7 @@ async fn fido2_credentials_lifecycle_counter_rules_and_triggers() {
         2
     );
 
-    // SQLite defense-in-depth triggers must block tampering, unrevoking, regression, and deletion.
+    // SQLite defense-in-depth triggers must block tampering, unrevoking, unsealed revocation, regression, and deletion.
     assert!(
         sqlx::query(
             "UPDATE fido2_credentials SET approver_id = 'eve' WHERE credential_id_b64url = 'cred-1'"
@@ -1443,6 +1446,24 @@ async fn fido2_credentials_lifecycle_counter_rules_and_triggers() {
     );
     assert!(
         sqlx::query(
+            "UPDATE fido2_credentials SET revoked_at_utc = ?1 WHERE credential_id_b64url = 'cred-1'"
+        )
+        .bind(&revoked_ts)
+        .execute(store.pool())
+        .await
+        .is_err()
+    );
+    assert!(
+        sqlx::query(
+            "UPDATE fido2_credentials SET revoked_at_utc = ?1, seal = '' WHERE credential_id_b64url = 'cred-1'"
+        )
+        .bind(&revoked_ts)
+        .execute(store.pool())
+        .await
+        .is_err()
+    );
+    assert!(
+        sqlx::query(
             "UPDATE fido2_credentials SET sign_count = 10 WHERE credential_id_b64url = 'cred-1'"
         )
         .execute(store.pool())
@@ -1454,6 +1475,23 @@ async fn fido2_credentials_lifecycle_counter_rules_and_triggers() {
             .execute(store.pool())
             .await
             .is_err()
+    );
+    assert!(
+        sqlx::query(
+            "UPDATE fido2_credentials SET revoked_at_utc = ?1 WHERE credential_id_b64url = 'cred-2'"
+        )
+        .bind(fmt_ts(t0 + Duration::seconds(99)))
+        .execute(store.pool())
+        .await
+        .is_err()
+    );
+    assert!(
+        sqlx::query(
+            "UPDATE fido2_credentials SET seal = 'forged' WHERE credential_id_b64url = 'cred-2'"
+        )
+        .execute(store.pool())
+        .await
+        .is_err()
     );
     assert!(
         sqlx::query("DELETE FROM fido2_credentials WHERE credential_id_b64url = 'cred-1'")

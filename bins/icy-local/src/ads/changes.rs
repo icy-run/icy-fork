@@ -2135,7 +2135,7 @@ impl AdsChangeManager {
 
         let apply_outcome = self
             .store
-            .confirm_and_apply_governance_change(&meta, now, move |tx_row, active_creds| {
+            .confirm_and_apply_governance_change(&meta, now, move |tx_row, active_creds, now_str| {
                 // 1. Re-verify change row seal inside BEGIN IMMEDIATE.
                 if !sealer.verify_change_seal(tx_row) {
                     return Err(
@@ -2230,6 +2230,12 @@ impl AdsChangeManager {
                         credential_id_b64url,
                         ..
                     } => {
+                        let target_cred = active_creds
+                            .iter()
+                            .find(|c| c.credential_id_b64url == *credential_id_b64url)
+                            .ok_or_else(|| {
+                                "target hardware key not found or already revoked".to_owned()
+                            })?;
                         let remaining_active = active_creds
                             .iter()
                             .filter(|c| c.credential_id_b64url != *credential_id_b64url)
@@ -2240,8 +2246,18 @@ impl AdsChangeManager {
                                     .to_owned(),
                             );
                         }
+                        let revoked_seal = cred_seal_key.seal_fields(
+                            &target_cred.credential_id_b64url,
+                            &target_cred.approver_id,
+                            &target_cred.aaguid,
+                            &target_cred.p256_pubkey_sec1_hex,
+                            &target_cred.created_at_utc,
+                            Some(now_str),
+                        );
                         Ok(GovernanceApplyEffect::RevokeCredential {
                             credential_id_b64url: credential_id_b64url.clone(),
+                            revoked_at_utc: now_str.to_owned(),
+                            revoked_seal,
                         })
                     }
                     GovernanceProposalPayload::ConfigAccept { .. } => {

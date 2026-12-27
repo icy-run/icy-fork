@@ -250,7 +250,8 @@ impl HmacCredentialSealer {
         Self::from_key_bytes(*unified.as_bytes())
     }
 
-    /// Computes the lowercase hex HMAC-SHA256 seal for the immutable fields of a credential row.
+    /// Computes the lowercase hex HMAC-SHA256 seal for the sealed fields and removal state of a
+    /// credential row (excluding `sign_count`).
     #[must_use]
     pub fn seal_fields(
         &self,
@@ -259,6 +260,7 @@ impl HmacCredentialSealer {
         aaguid: &str,
         p256_pubkey_sec1_hex: &str,
         created_at_utc: &str,
+        revoked_at_utc: Option<&str>,
     ) -> String {
         let digest = compute_credential_seal_digest(
             credential_id_b64url,
@@ -266,6 +268,7 @@ impl HmacCredentialSealer {
             aaguid,
             p256_pubkey_sec1_hex,
             created_at_utc,
+            revoked_at_utc,
         );
         hex::encode(hmac_sha256_32(&self.key, &digest))
     }
@@ -279,12 +282,16 @@ impl HmacCredentialSealer {
             &record.aaguid,
             &record.p256_pubkey_sec1_hex,
             &record.created_at_utc,
+            record.revoked_at_utc.as_deref(),
         )
     }
 }
 
 impl CredentialSealVerifier for HmacCredentialSealer {
     fn verify_credential_seal(&self, record: &Fido2CredentialRecord) -> bool {
+        if record.seal.len() != 64 {
+            return false;
+        }
         let Ok(presented) = hex::decode(&record.seal) else {
             return false;
         };
@@ -297,6 +304,7 @@ impl CredentialSealVerifier for HmacCredentialSealer {
             &record.aaguid,
             &record.p256_pubkey_sec1_hex,
             &record.created_at_utc,
+            record.revoked_at_utc.as_deref(),
         );
         let expected = hmac_sha256_32(&self.key, &digest);
         bool::from(presented.as_slice().ct_eq(&expected))

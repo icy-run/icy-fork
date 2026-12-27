@@ -335,10 +335,15 @@ pub struct ConfirmGovernanceMeta {
 pub enum GovernanceApplyEffect {
     /// Insert the attested, sealed hardware key into `fido2_credentials`.
     InsertCredential(Fido2CredentialRecord),
-    /// Permanently revoke `credential_id_b64url` in `fido2_credentials`.
+    /// Permanently revoke `credential_id_b64url` in `fido2_credentials` and update its external
+    /// seal in the same transaction.
     RevokeCredential {
         /// Active credential ID to revoke.
         credential_id_b64url: String,
+        /// Exact UTC RFC 3339 revocation timestamp covered by `revoked_seal`.
+        revoked_at_utc: String,
+        /// Updated external HMAC-SHA256 seal covering the revoked state (`revoked_at_utc`).
+        revoked_seal: String,
     },
     /// Upsert the newly accepted sealed `[amazon_ads]` baseline in `ads_config_baseline`.
     UpdateConfigBaseline(ConfigBaselineRow),
@@ -1110,6 +1115,7 @@ impl SqliteStore {
         F: FnOnce(
             &GovernanceChangeRow,
             &[Fido2CredentialRecord],
+            &str,
         ) -> Result<GovernanceApplyEffect, String>,
     {
         require_non_empty("change_id", &meta.change_id)?;
@@ -1173,7 +1179,7 @@ impl SqliteStore {
             .map(decode_fido2_row)
             .collect::<Result<_, _>>()?;
 
-        let effect = match authorize_in_tx(&row, &active_creds) {
+        let effect = match authorize_in_tx(&row, &active_creds, &now_str) {
             Ok(effect) => effect,
             Err(reason) => {
                 tx.rollback().await?;
@@ -1215,15 +1221,21 @@ impl SqliteStore {
             }
             GovernanceApplyEffect::RevokeCredential {
                 credential_id_b64url,
+                revoked_at_utc,
+                revoked_seal,
             } => {
                 require_non_empty("credential_id_b64url", &credential_id_b64url)?;
+                require_non_empty("revoked_at_utc", &revoked_at_utc)?;
+                parse_rfc3339_utc(&revoked_at_utc)?;
+                require_non_empty("revoked_seal", &revoked_seal)?;
                 let revoked = sqlx::query(
                     "UPDATE fido2_credentials \
-                     SET revoked_at_utc = ?2 \
+                     SET revoked_at_utc = ?2, seal = ?3 \
                      WHERE credential_id_b64url = ?1 AND revoked_at_utc IS NULL",
                 )
                 .bind(&credential_id_b64url)
-                .bind(&now_str)
+                .bind(&revoked_at_utc)
+                .bind(&revoked_seal)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
@@ -1618,13 +1630,15 @@ mod tests {
                 s.confirm_and_apply_governance_change(
                     &meta,
                     now + Duration::seconds(5),
-                    |r, creds| {
+                    |r, creds, now_str| {
                         let people: BTreeSet<&str> =
                             creds.iter().map(|c| c.approver_id.as_str()).collect();
                         assert_eq!(people.len(), 2);
                         assert_eq!(r.change_id, "chg-1");
                         Ok(GovernanceApplyEffect::RevokeCredential {
                             credential_id_b64url: "cred-bob".to_owned(),
+                            revoked_at_utc: now_str.to_owned(),
+                            revoked_seal: "f".repeat(64),
                         })
                     },
                 )
