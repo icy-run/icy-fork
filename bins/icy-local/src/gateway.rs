@@ -5635,6 +5635,75 @@ impl Gateway {
             };
         }
 
+        // ---------------------------------------------------------------------
+        // STEP 2b: Amazon Ads Guard Classification (mirrors run_tool_call)
+        // ---------------------------------------------------------------------
+        if let Some(ads) = &self.ads_service
+            && ads.is_guarded_upstream(upstream_name)
+        {
+            match icy_guard::classify_ads_tool(raw_tool_name) {
+                icy_guard::AdsToolClass::Denied => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    let _ = self
+                        .finish_early_deny(
+                            call_id,
+                            &req.session_id,
+                            &req.agent_id,
+                            req.task_id.as_deref(),
+                            &req.namespaced_tool,
+                            fallback_args_sha,
+                            format!(
+                                "tool '{raw_tool_name}' is not allowed on guarded Amazon Ads upstream '{upstream_name}'"
+                            ),
+                            vec!["ads_tool_denied".to_owned()],
+                            Some("ICY_ADS_TOOL_DENIED".to_owned()),
+                            None,
+                            started,
+                        )
+                        .await;
+                    return CheckResponse {
+                        call_id,
+                        verdict: Verdict::Deny,
+                        error_code: Some("ICY_ADS_TOOL_DENIED".to_owned()),
+                        canary_tripped: None,
+                        approved_by: None,
+                        stage_id: None,
+                        reason: None,
+                    };
+                }
+                icy_guard::AdsToolClass::GuardedWrite(_) => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    let _ = self
+                        .finish_early_deny(
+                            call_id,
+                            &req.session_id,
+                            &req.agent_id,
+                            req.task_id.as_deref(),
+                            &req.namespaced_tool,
+                            fallback_args_sha,
+                            format!(
+                                "guarded Amazon Ads write '{raw_tool_name}' cannot be pre-approved via /v1/check; execute through MCP"
+                            ),
+                            vec!["ads_guarded_write_requires_mcp".to_owned()],
+                            Some("ICY_ADS_GUARDED_WRITE_REQUIRES_MCP".to_owned()),
+                            None,
+                            started,
+                        )
+                        .await;
+                    return CheckResponse {
+                        call_id,
+                        verdict: Verdict::Deny,
+                        error_code: Some("ICY_ADS_GUARDED_WRITE_REQUIRES_MCP".to_owned()),
+                        canary_tripped: None,
+                        approved_by: None,
+                        stage_id: None,
+                        reason: None,
+                    };
+                }
+                icy_guard::AdsToolClass::AllowedRead => {}
+            }
+        }
+
         let mut extracted = extract_call_metadata(raw_tool_name, args_map);
         let owner_asks = self.settle_found(&mut extracted, upstream_name, &req.namespaced_tool);
         let unsent_payment = self.complete_payment(&mut extracted, call_id);

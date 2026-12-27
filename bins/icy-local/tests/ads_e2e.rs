@@ -4002,3 +4002,129 @@ async fn e2e_item_f_and_h_two_people_timelock_slack_alert_sealed_config_restart_
     let _ = tx2.send(());
     let _ = task2.await;
 }
+
+#[tokio::test]
+async fn review_v1_check_enforces_ads_tool_guard_fail_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("icy-home");
+    std::fs::create_dir_all(&home_dir).expect("home_dir");
+    let db_path = tmp.path().join("icy.db");
+    let context_path = tmp.path().join("ads-context.json");
+    let amazon = FakeAmazonServers::start().await;
+    write_context_file(&context_path, 30, true, 40);
+
+    // Wildcard icy allow rule on the guarded Amazon Ads upstream: safe on /mcp thanks to STEP 2b,
+    // and /v1/check MUST enforce the exact same fail-closed Ads tool classification.
+    let toml_str = build_ads_toml(
+        &amazon.mcp_url,
+        context_path.to_str().expect("utf8 path"),
+        3600,
+    )
+    .replace(
+        r#"tools = [
+  "amazon_ads_acme__campaign_management-query_campaign",
+  "amazon_ads_acme__campaign_management-query_target",
+  "amazon_ads_acme__query_campaign",
+  "amazon_ads_acme__query_target",
+]"#,
+        r#"tools = ["amazon_ads_acme__*"]"#,
+    );
+
+    let (gateway_addr, _gateway, shutdown_tx, server_task) = start_gateway_server(
+        &toml_str,
+        &home_dir,
+        &db_path,
+        &amazon.lwa_url,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .expect("http client");
+
+    let post_check = |namespaced_tool: &str, args: Value| {
+        let http = http.clone();
+        let url = format!("http://{gateway_addr}/v1/check");
+        let tool = namespaced_tool.to_owned();
+        async move {
+            let resp = http
+                .post(&url)
+                .header("Authorization", format!("Bearer {BOT_TOKEN}"))
+                .json(&json!({
+                    "session_id": "sess-review-check",
+                    "agent_id": "ppc-bot",
+                    "namespaced_tool": tool,
+                    "args": args,
+                }))
+                .send()
+                .await
+                .expect("POST /v1/check");
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.json::<Value>().await.expect("check json")
+        }
+    };
+
+    // Unlisted mutating / meta tools on a guarded Amazon Ads upstream MUST be denied.
+    for denied_tool in [
+        "amazon_ads_acme__update_campaign",
+        "amazon_ads_acme__create_campaign",
+        "amazon_ads_acme__invoke_tool",
+        "amazon_ads_acme__campaign_management-update_campaign",
+    ] {
+        let body = post_check(denied_tool, json!({ "body": {} })).await;
+        assert_eq!(
+            body["verdict"],
+            json!("deny"),
+            "POST /v1/check must deny unlisted Ads tool '{denied_tool}', got {body}"
+        );
+        assert_eq!(body["error_code"], json!("ICY_ADS_TOOL_DENIED"));
+    }
+
+    // Guarded write tools MUST NOT be pre-approved via /v1/check (must execute via MCP with
+    // live preflight, Cedar, per-profile locks, and signed receipts).
+    for guarded_write in [
+        "amazon_ads_acme__campaign_management-update_campaign_budget",
+        "amazon_ads_acme__campaign_management-update_target_bid",
+        "amazon_ads_acme__campaign_management-delete_campaign",
+    ] {
+        let body = post_check(
+            guarded_write,
+            budget_args(ADVERTISER_ACCOUNT_ID, "camp-1", 110.0),
+        )
+        .await;
+        assert_eq!(
+            body["verdict"],
+            json!("deny"),
+            "POST /v1/check must deny guarded Ads write '{guarded_write}', got {body}"
+        );
+        assert_eq!(
+            body["error_code"],
+            json!("ICY_ADS_GUARDED_WRITE_REQUIRES_MCP")
+        );
+    }
+
+    // Explicitly allowlisted read-only Amazon Ads tools still pass /v1/check.
+    let read_body = post_check(
+        "amazon_ads_acme__campaign_management-query_campaign",
+        json!({
+            "body": {
+                "accessRequestedAccount": { "advertiserAccountId": ADVERTISER_ACCOUNT_ID },
+                "adProductFilter": { "include": ["SPONSORED_PRODUCTS"] },
+                "campaignIdFilter": { "include": ["camp-1"] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        read_body["verdict"],
+        json!("allow"),
+        "allowlisted read tool must remain allowed on /v1/check, got {read_body}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = server_task.await;
+}
