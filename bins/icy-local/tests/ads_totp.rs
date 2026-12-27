@@ -535,3 +535,111 @@ async fn totp_secrets_are_0600_redacted_never_in_db_and_concurrent_window_allows
 
     sqlite.close().await;
 }
+
+#[tokio::test]
+async fn review_totp_lockout_checked_atomically_inside_consume_window_transaction() {
+    /// Wraps production `icy_local::ads::service::SqliteTotpStore` and injects 5 concurrent
+    /// failures into SQLite right after the unlocked pre-check returns, simulating a concurrent
+    /// brute-force / cross-process lockout race before `consume_totp_window` commits.
+    struct RaceInjectingTotpStore {
+        inner: icy_local::ads::service::SqliteTotpStore,
+        now: DateTime<Utc>,
+    }
+
+    #[async_trait]
+    impl TotpReplayStore for RaceInjectingTotpStore {
+        async fn count_totp_failures_since(
+            &self,
+            approver_id: &str,
+            since_unix: i64,
+        ) -> LocalResult<u32> {
+            let before = self
+                .inner
+                .count_totp_failures_since(approver_id, since_unix)
+                .await?;
+            // Simulate 5 concurrent bad-code failures committing before window consumption runs.
+            for i in 0..5 {
+                let ts = self.now - chrono::Duration::seconds(i);
+                let _ = self
+                    .inner
+                    .0
+                    .record_totp_failure(approver_id, ts)
+                    .await
+                    .expect("inject concurrent failure");
+            }
+            Ok(before)
+        }
+
+        async fn record_totp_failure(
+            &self,
+            approver_id: &str,
+            failed_at_utc: &str,
+            failed_at_unix: i64,
+        ) -> LocalResult<()> {
+            self.inner
+                .record_totp_failure(approver_id, failed_at_utc, failed_at_unix)
+                .await
+        }
+
+        async fn consume_totp_window(
+            &self,
+            approver_id: &str,
+            totp_window_unix: i64,
+            stage_id: &str,
+        ) -> LocalResult<bool> {
+            self.inner
+                .consume_totp_window(approver_id, totp_window_unix, stage_id)
+                .await
+        }
+
+        async fn consume_totp_window_checked(
+            &self,
+            approver_id: &str,
+            totp_window_unix: i64,
+            stage_id: &str,
+            since_unix: i64,
+        ) -> LocalResult<icy_local::ads::totp::TotpWindowConsumeResult> {
+            self.inner
+                .consume_totp_window_checked(approver_id, totp_window_unix, stage_id, since_unix)
+                .await
+        }
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let sqlite = SqliteStore::open(dir.path().join("totp_race.db"))
+        .await
+        .expect("open db");
+    let secrets = TotpSecretStore::open_in_dir(dir.path()).expect("open secrets");
+    secrets.enroll("dave").expect("enroll dave");
+    let (_, raw_secret) = secrets
+        .lookup_enrolled("dave")
+        .expect("lookup")
+        .expect("enrolled");
+
+    let ts = 1_700_000_900_i64;
+    let now = utc(ts);
+    let code = generate_totp_code(&raw_secret, ts as u64).expect("gen code");
+    let challenge = "ee".repeat(32);
+
+    let racing_store = RaceInjectingTotpStore {
+        inner: icy_local::ads::service::SqliteTotpStore(sqlite.clone()),
+        now,
+    };
+    let verifier = TotpVerifier::new(&secrets, &racing_store);
+    let res = verifier
+        .verify_stage_approval("dave", "stage-race-1", &challenge, &challenge, &code, now)
+        .await;
+    assert!(
+        matches!(res, Err(TotpError::LockedOut { failures, .. }) if failures >= 5),
+        "valid code arriving after 5 concurrent failures must be rejected as LockedOut inside BEGIN IMMEDIATE, got {res:?}"
+    );
+    assert!(
+        !sqlite
+            .is_totp_window_used("dave", (ts / 30) * 30)
+            .await
+            .expect("check window"),
+        "locked-out attempt must not consume the TOTP window"
+    );
+
+    sqlite.close().await;
+}

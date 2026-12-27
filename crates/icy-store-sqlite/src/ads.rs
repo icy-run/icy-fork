@@ -72,6 +72,21 @@ pub enum StageClaimOutcome {
     LimitExceeded(AttemptLimitRejection),
 }
 
+/// Outcome of atomically checking TOTP lockout and consuming a 30-second window inside
+/// `BEGIN IMMEDIATE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TotpWindowConsumeOutcome {
+    /// Approver was not locked out and the `(approver_id, totp_window_unix)` pair was newly recorded.
+    Consumed,
+    /// The `(approver_id, totp_window_unix)` pair had already been consumed.
+    WindowAlreadyUsed,
+    /// Approver had already reached [`TOTP_LOCKOUT_THRESHOLD`] failures inside the lockout window.
+    LockedOut {
+        /// Number of recent failures observed inside the transaction.
+        failures: u32,
+    },
+}
+
 /// Outcome of atomically consuming a single-use server nonce from `ads_issued_nonces`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NonceConsumeOutcome {
@@ -1817,6 +1832,71 @@ impl SqliteStore {
         .rows_affected();
         tx.commit().await?;
         Ok(inserted == 1)
+    }
+
+    /// Atomically checks that `approver_id` has fewer than [`TOTP_LOCKOUT_THRESHOLD`] (5) failures
+    /// within the trailing [`TOTP_LOCKOUT_WINDOW_SECS`] (15-minute) window AND records
+    /// `(approver_id, totp_window_unix, stage_id)` inside ONE `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Eliminates the TOCTOU window between checking `totp_failures` and inserting into
+    /// `totp_used_windows` under concurrent or cross-process TOTP attempts.
+    pub async fn consume_totp_window_checked(
+        &self,
+        approver_id: &str,
+        totp_window_unix: i64,
+        stage_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<TotpWindowConsumeOutcome, StoreError> {
+        require_non_empty("approver_id", approver_id)?;
+        require_non_empty("stage_id", stage_id)?;
+        if totp_window_unix < 0 {
+            return Err(StoreError::InvalidInput(format!(
+                "totp_window_unix must not be negative: {totp_window_unix}"
+            )));
+        }
+
+        let cutoff = now - Duration::seconds(TOTP_LOCKOUT_WINDOW_SECS);
+        let loose_unix = cutoff.timestamp() - 1;
+
+        let mut tx = self.begin_immediate().await?;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT failed_at_utc FROM totp_failures \
+             WHERE approver_id = ?1 AND failed_at_unix >= ?2",
+        )
+        .bind(approver_id)
+        .bind(loose_unix)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut failures = 0_u32;
+        for ts_raw in rows {
+            let ts = parse_rfc3339_utc(&ts_raw)?;
+            if ts >= cutoff {
+                failures = failures.saturating_add(1);
+            }
+        }
+        if failures >= TOTP_LOCKOUT_THRESHOLD {
+            tx.commit().await?;
+            return Ok(TotpWindowConsumeOutcome::LockedOut { failures });
+        }
+
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO totp_used_windows (approver_id, totp_window_unix, stage_id) \
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(approver_id)
+        .bind(totp_window_unix)
+        .bind(stage_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+
+        if inserted == 1 {
+            Ok(TotpWindowConsumeOutcome::Consumed)
+        } else {
+            Ok(TotpWindowConsumeOutcome::WindowAlreadyUsed)
+        }
     }
 
     /// Returns `true` if `(approver_id, totp_window_unix)` has already been consumed.

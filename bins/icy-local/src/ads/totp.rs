@@ -108,6 +108,20 @@ impl TotpError {
     }
 }
 
+/// Outcome of atomically checking persistent lockout and consuming a 30-second TOTP window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TotpWindowConsumeResult {
+    /// Window newly consumed; approver was not locked out.
+    Consumed,
+    /// `(approver_id, totp_window_unix)` was already used.
+    WindowAlreadyUsed,
+    /// Approver reached the 15-minute failure lockout threshold inside the atomic transaction.
+    LockedOut {
+        /// Recent failure count observed inside the transaction.
+        failures: u32,
+    },
+}
+
 /// Persistent SQLite operations needed for single-use TOTP windows and restart-safe lockout.
 ///
 /// Backed by `totp_used_windows` and `totp_failures` from migration `0015_amazon_ads_guard.sql`.
@@ -139,6 +153,31 @@ pub trait TotpReplayStore: Send + Sync {
         totp_window_unix: i64,
         stage_id: &str,
     ) -> LocalResult<bool>;
+
+    /// Atomically checks lockout (`failed_at_unix >= since_unix`) and consumes
+    /// `(approver_id, totp_window_unix, stage_id)` in a single `BEGIN IMMEDIATE` transaction.
+    async fn consume_totp_window_checked(
+        &self,
+        approver_id: &str,
+        totp_window_unix: i64,
+        stage_id: &str,
+        since_unix: i64,
+    ) -> LocalResult<TotpWindowConsumeResult> {
+        let failures = self
+            .count_totp_failures_since(approver_id, since_unix)
+            .await?;
+        if failures >= TOTP_LOCKOUT_THRESHOLD {
+            return Ok(TotpWindowConsumeResult::LockedOut { failures });
+        }
+        if self
+            .consume_totp_window(approver_id, totp_window_unix, stage_id)
+            .await?
+        {
+            Ok(TotpWindowConsumeResult::Consumed)
+        } else {
+            Ok(TotpWindowConsumeResult::WindowAlreadyUsed)
+        }
+    }
 }
 
 /// One-time enrolment material returned when provisioning a TOTP secret for an approver.
@@ -440,20 +479,39 @@ impl<'a, S: TotpReplayStore + ?Sized> TotpVerifier<'a, S> {
             return Err(TotpError::InvalidCode);
         };
 
-        let inserted = self
+        match self
             .store
-            .consume_totp_window(&enrolled_approver_id, matched_window_unix, stage_id)
+            .consume_totp_window_checked(
+                &enrolled_approver_id,
+                matched_window_unix,
+                stage_id,
+                lockout_since,
+            )
             .await
-            .map_err(|e| TotpError::Persistence(e.to_string()))?;
-        if !inserted {
-            tracing::warn!(
-                approver_id = %enrolled_approver_id,
-                window_unix = matched_window_unix,
-                "TOTP approval refused: window already used"
-            );
-            return Err(TotpError::WindowAlreadyUsed {
-                window_unix: matched_window_unix,
-            });
+            .map_err(|e| TotpError::Persistence(e.to_string()))?
+        {
+            TotpWindowConsumeResult::Consumed => {}
+            TotpWindowConsumeResult::LockedOut { failures } => {
+                tracing::warn!(
+                    approver_id = %enrolled_approver_id,
+                    failures,
+                    "TOTP approval refused inside commit: approver is locked out"
+                );
+                return Err(TotpError::LockedOut {
+                    failures,
+                    window_secs: TOTP_LOCKOUT_WINDOW_SECS,
+                });
+            }
+            TotpWindowConsumeResult::WindowAlreadyUsed => {
+                tracing::warn!(
+                    approver_id = %enrolled_approver_id,
+                    window_unix = matched_window_unix,
+                    "TOTP approval refused: window already used"
+                );
+                return Err(TotpError::WindowAlreadyUsed {
+                    window_unix: matched_window_unix,
+                });
+            }
         }
 
         Ok(VerifiedTotpApproval {

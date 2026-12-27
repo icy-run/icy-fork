@@ -29,7 +29,7 @@ use icy_guard::{
 };
 use icy_store_sqlite::ads::{
     AutoAttemptRecordOutcome, SpendReceiptExportFilter, StageClaimOutcome, StageListFilter,
-    StageTransitionOutcome,
+    StageTransitionOutcome, TotpWindowConsumeOutcome,
 };
 use icy_store_sqlite::ads_changes::GovernanceChangeStatus;
 use icy_store_sqlite::{AuditHmacKey, CallOutcome, EventRecord, SqliteStore};
@@ -68,6 +68,7 @@ use crate::ads::passkey::{
 use crate::ads::token::LwaTokenManager;
 use crate::ads::totp::{
     TOTP_SECRETS_FILENAME, TotpError, TotpReplayStore, TotpSecretStore, TotpVerifier,
+    TotpWindowConsumeResult,
 };
 use crate::ads::usb::{IssuedAdsNonceResponse, StageDetailView};
 use crate::ads::watch::{
@@ -213,6 +214,32 @@ impl TotpReplayStore for SqliteTotpStore {
             .0
             .consume_totp_window(approver_id, totp_window_unix, stage_id)
             .await?)
+    }
+
+    async fn consume_totp_window_checked(
+        &self,
+        approver_id: &str,
+        totp_window_unix: i64,
+        stage_id: &str,
+        since_unix: i64,
+    ) -> LocalResult<TotpWindowConsumeResult> {
+        let now_unix = since_unix.saturating_add(TOTP_LOCKOUT_WINDOW_SECS);
+        let now = DateTime::from_timestamp(now_unix, 0).ok_or_else(|| {
+            LocalError::Gateway(format!("invalid TOTP lockout cutoff unix={since_unix}"))
+        })?;
+        match self
+            .0
+            .consume_totp_window_checked(approver_id, totp_window_unix, stage_id, now)
+            .await?
+        {
+            TotpWindowConsumeOutcome::Consumed => Ok(TotpWindowConsumeResult::Consumed),
+            TotpWindowConsumeOutcome::WindowAlreadyUsed => {
+                Ok(TotpWindowConsumeResult::WindowAlreadyUsed)
+            }
+            TotpWindowConsumeOutcome::LockedOut { failures } => {
+                Ok(TotpWindowConsumeResult::LockedOut { failures })
+            }
+        }
     }
 }
 
