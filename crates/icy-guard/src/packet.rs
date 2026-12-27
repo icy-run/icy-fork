@@ -439,6 +439,7 @@ fn verify_and_count_approval(
                     check_hardware_envelope_without_key(
                         fido2,
                         &auth_data,
+                        &expected_challenge,
                         &sig_der,
                         client_data_json.as_deref(),
                     )?;
@@ -453,6 +454,7 @@ fn verify_and_count_approval(
 fn check_hardware_envelope_without_key(
     fido2: &Fido2AssertionRecord,
     auth_data: &[u8],
+    expected_challenge: &[u8; 32],
     sig_der: &[u8],
     client_data_json: Option<&[u8]>,
 ) -> Result<(), Fido2Error> {
@@ -465,27 +467,15 @@ fn check_hardware_envelope_without_key(
     if auth_data[..32] != sha256_32(FIDO2_RP_ID.as_bytes()) {
         return Err(Fido2Error::RpIdHashMismatch);
     }
-    let flags = auth_data[32];
-    if (flags & 0x01) == 0 {
-        return Err(Fido2Error::UserPresenceRequired);
-    }
-    if (flags & 0x04) == 0 {
-        return Err(Fido2Error::UserVerificationRequired);
-    }
-    if (flags & 0x08) != 0 || (flags & 0x10) != 0 {
-        return Err(Fido2Error::SyncedPasskeyRejected);
-    }
-    if sig_der.is_empty() {
-        return Err(Fido2Error::InvalidSignature);
-    }
+    // Enforce all device-bound hardware flags (UP=1, UV=1, BE=0, BS=0, AT=0) and reject
+    // unexpected trailing bytes or malformed CBOR extensions even without the approver pubkey.
+    let _ = crate::fido2::assert_device_bound_hardware_flags(auth_data)?;
+    // Validate strict canonical ASN.1 DER P-256 signature encoding with no trailing bytes.
+    let der_sig =
+        p256::ecdsa::DerSignature::from_bytes(sig_der).map_err(|_| Fido2Error::InvalidSignature)?;
+    let _ = p256::ecdsa::Signature::try_from(der_sig).map_err(|_| Fido2Error::InvalidSignature)?;
     if let Some(cd_bytes) = client_data_json {
-        let value: serde_json::Value = serde_json::from_slice(cd_bytes)
-            .map_err(|e| Fido2Error::InvalidClientDataJson(e.to_string()))?;
-        if !value.is_object() {
-            return Err(Fido2Error::InvalidClientDataJson(
-                "clientDataJSON must be a JSON object".to_owned(),
-            ));
-        }
+        crate::fido2::verify_webauthn_client_data(cd_bytes, expected_challenge, FIDO2_RP_ID, None)?;
     }
     Ok(())
 }

@@ -18,7 +18,12 @@ use base64::Engine as _;
 use chrono::Utc;
 use clap::Subcommand;
 use icy_config::{ReceiptsConfig, parse_config};
+use icy_guard::contracts::SpendReceiptRow;
+use icy_guard::spend_receipt::{
+    decode_verifying_key_b64url, receipt_from_row, spend_receipt_key_id, verify_receipt,
+};
 use icy_receipt::{Head, ReceiptSigner, VerifyingKey};
+use icy_store_sqlite::ads::SpendReceiptExportFilter;
 use icy_store_sqlite::ads_watch::SpendReceiptIndexEntry;
 use icy_store_sqlite::{ReceiptReport, SqliteStore, StoreError};
 use icy_types::{CloudToDevice, FreezeScope};
@@ -34,8 +39,9 @@ use uuid::Uuid;
 use crate::error::{LocalError, LocalResult};
 use crate::freeze::{FreezeLatch, FreezeSource};
 use crate::keys::{
-    DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair, SpendReceiptKeyPair,
-    create_private_dir, default_icy_home_dir, parse_verifying_key_hex, write_secret_file_0600,
+    DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair, SPEND_RECEIPT_META_FILENAME,
+    SpendReceiptKeyPair, create_private_dir, default_icy_home_dir, parse_verifying_key_hex,
+    write_secret_file_0600,
 };
 use crate::receipt_record::{self, AcceptedRestore, ReceiptRecord};
 
@@ -44,7 +50,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Folder inside the private GitHub repository holding Amazon Ads spend-receipt heads.
 const SPEND_RECEIPTS_FOLDER: &str = "spend-receipts";
 /// Public metadata filename copied by `icy audit copy` when `spend_receipt.key` exists (never holds private key bytes).
-const SPEND_KEY_META_FILENAME: &str = "spend_receipt.json";
+const SPEND_KEY_META_FILENAME: &str = SPEND_RECEIPT_META_FILENAME;
 /// Retry delay when a spend-receipt copy attempt fails transiently.
 const SPEND_COPY_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Name of the log in a folder made by `icy audit copy`.
@@ -1029,6 +1035,14 @@ async fn verify_with_spend_copy(
         }
     }
     let spend_index = store.list_spend_receipt_index().await?;
+    let spend_rows_res = if spend_index.is_empty() {
+        Ok(Vec::new())
+    } else {
+        store
+            .export_spend_receipts(&SpendReceiptExportFilter::default())
+            .await
+    };
+    let spend_verifying_keys = collect_spend_verifying_keys(home)?;
     let outside = noted.heads.iter().chain(copied.iter().flatten());
     let checked = store
         .check_receipts(keys, outside.cloned().collect(), &owned.earlier_logs)
@@ -1064,6 +1078,19 @@ async fn verify_with_spend_copy(
              don't trust.",
             home.display()
         ));
+    }
+
+    match spend_rows_res {
+        Ok(spend_rows) => {
+            for problem in verify_local_spend_receipts(&spend_rows, &spend_verifying_keys) {
+                report.problems.add(problem);
+            }
+        }
+        Err(err) => {
+            report.problems.add(format!(
+                "Spend receipts table contains malformed or tampered data: {err}"
+            ));
+        }
     }
 
     if let Some(spend_heads) = &spend_copied_heads {
@@ -1271,14 +1298,18 @@ async fn read_spend_copies(
 
 async fn collect_spend_key_ids(home: &Path, store: &SqliteStore) -> LocalResult<Vec<String>> {
     let mut ids = BTreeSet::new();
-    if let Some(spend_kp) = SpendReceiptKeyPair::load_optional_from_dir(home)? {
-        ids.insert(spend_kp.key_id());
-    }
+    // Prefer public spend_receipt.json metadata so verification avoids reading private key files.
+    let mut found_public_meta = false;
     if let Ok(raw) = std::fs::read_to_string(home.join(SPEND_KEY_META_FILENAME))
         && let Ok(meta) = serde_json::from_str::<SpendKeyPublicMetadata>(&raw)
         && is_hex_64(&meta.key_id)
     {
         ids.insert(meta.key_id);
+        found_public_meta = true;
+    }
+    if !found_public_meta && let Some(spend_kp) = SpendReceiptKeyPair::load_optional_from_dir(home)?
+    {
+        ids.insert(spend_kp.key_id());
     }
     for kid in store.list_spend_receipt_key_ids().await? {
         if is_hex_64(&kid) {
@@ -1286,6 +1317,76 @@ async fn collect_spend_key_ids(home: &Path, store: &SqliteStore) -> LocalResult<
         }
     }
     Ok(ids.into_iter().collect())
+}
+
+fn collect_spend_verifying_keys(home: &Path) -> LocalResult<BTreeMap<String, VerifyingKey>> {
+    let mut map = BTreeMap::new();
+    if let Ok(raw) = std::fs::read_to_string(home.join(SPEND_KEY_META_FILENAME))
+        && let Ok(meta) = serde_json::from_str::<SpendKeyPublicMetadata>(&raw)
+        && let Ok(vk) = decode_verifying_key_b64url(&meta.pubkey_b64url)
+        && spend_receipt_key_id(&vk) == meta.key_id
+    {
+        map.insert(meta.key_id, vk);
+    }
+    if map.is_empty()
+        && let Some(spend_kp) = SpendReceiptKeyPair::load_optional_from_dir(home)?
+    {
+        map.insert(spend_kp.key_id(), spend_kp.verifying_key());
+    }
+    Ok(map)
+}
+
+/// Cryptographically verifies every local `spend_receipts` row: RFC 8785 JCS SHA-256 integrity,
+/// per-profile `prev_receipt_sha256` hash-chain continuity starting at genesis (`None`), and
+/// Ed25519 signature verification against any known spend-receipt verifying key.
+fn verify_local_spend_receipts(
+    rows: &[SpendReceiptRow],
+    verifying_keys: &BTreeMap<String, VerifyingKey>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut last_hash_by_profile: BTreeMap<&str, String> = BTreeMap::new();
+
+    for row in rows {
+        let signed = match receipt_from_row(row) {
+            Ok(s) => s,
+            Err(err) => {
+                problems.push(format!(
+                    "Spend receipt {} (profile {}) failed integrity check: {err}",
+                    row.seq, row.pinned_profile_id
+                ));
+                continue;
+            }
+        };
+
+        if signed.payload.actor.pinned_profile_id != row.pinned_profile_id {
+            problems.push(format!(
+                "Spend receipt {} pinned_profile_id column disagrees with signed payload.",
+                row.seq
+            ));
+        }
+
+        let expected_prev = last_hash_by_profile.get(row.pinned_profile_id.as_str());
+        if row.prev_receipt_sha256.as_ref() != expected_prev
+            || signed.payload.prev_receipt_sha256.as_ref() != expected_prev
+        {
+            problems.push(format!(
+                "Spend receipt {} for profile {} breaks the per-profile hash chain (expected prev={:?}, got row={:?}).",
+                row.seq, row.pinned_profile_id, expected_prev, row.prev_receipt_sha256
+            ));
+        }
+        last_hash_by_profile.insert(row.pinned_profile_id.as_str(), row.payload_sha256.clone());
+
+        if let Some(vk) = verifying_keys.get(&signed.signature.key_id)
+            && let Err(err) = verify_receipt(&signed, vk)
+        {
+            problems.push(format!(
+                "Spend receipt {} (profile {}) failed Ed25519 signature verification: {err}",
+                row.seq, row.pinned_profile_id
+            ));
+        }
+    }
+
+    problems
 }
 
 /// Compares local `spend_receipts` rows against outside-copy [`SpendReceiptCopyHead`]s, detecting
@@ -1319,6 +1420,19 @@ fn compare_spend_index_with_copy(
 
     for (phash, mut heads) in outside_by_profile {
         heads.sort_by_key(|h| h.seq);
+        let mut seen_seq_hash: BTreeMap<u64, &str> = BTreeMap::new();
+        for head in &heads {
+            if let Some(&prev_hash) = seen_seq_hash.get(&head.seq)
+                && prev_hash != head.hash
+            {
+                problems.push(format!(
+                    "Outside copy for profile hash {phash} contains conflicting hashes for \
+                     spend receipt {} ({prev_hash} vs {}) — chain fork detected.",
+                    head.seq, head.hash
+                ));
+            }
+            seen_seq_hash.insert(head.seq, head.hash.as_str());
+        }
         let max_copied_seq = heads.last().map_or(0, |h| h.seq);
         let local_map = local_by_profile.get(phash);
         let local_max_seq = local_map

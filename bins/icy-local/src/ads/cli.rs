@@ -343,6 +343,67 @@ pub fn verify_receipts_with_copy_heads(
         }
     }
 
+    // Fail closed if the outside copy itself records conflicting hashes for the same (profile, seq)
+    // (chain fork), regardless of whether the packet starts mid-chain.
+    for (phash, heads) in &outside_by_profile {
+        let mut seen_seq_hash: BTreeMap<u64, &str> = BTreeMap::new();
+        for head in heads {
+            if let Some(&prev_hash) = seen_seq_hash.get(&head.seq)
+                && prev_hash != head.hash
+            {
+                return Err(LocalError::Exit {
+                    code: PacketVerifyExit::Failed.exit_code(),
+                    stderr: format!(
+                        "FAILED: outside copy for profile hash {phash} contains conflicting hashes \
+                         for receipt {} ({prev_hash} vs {}) — chain fork detected.",
+                        head.seq, head.hash
+                    ),
+                });
+            }
+            seen_seq_hash.insert(head.seq, head.hash.as_str());
+        }
+    }
+
+    // Ensure profiles present in the outside copy were not silently omitted from the packet.
+    let packet_profile_hashes: std::collections::BTreeSet<String> = packet_chains
+        .keys()
+        .map(|pid| spend_receipt_profile_hash(pid))
+        .collect();
+    match args.profile_id.as_deref() {
+        None => {
+            for (phash, heads) in &outside_by_profile {
+                if !packet_profile_hashes.contains(*phash)
+                    && let Some(newest) = heads.iter().max_by_key(|h| h.seq)
+                {
+                    return Err(LocalError::Exit {
+                        code: PacketVerifyExit::Failed.exit_code(),
+                        stderr: format!(
+                            "FAILED: outside copy has spend receipts for profile hash {phash} \
+                             (up to receipt {} / {}) which is completely missing from the packet.",
+                            newest.seq, newest.hash
+                        ),
+                    });
+                }
+            }
+        }
+        Some(pid) => {
+            let expected_hash = spend_receipt_profile_hash(pid);
+            if !packet_profile_hashes.contains(&expected_hash)
+                && let Some(heads) = outside_by_profile.get(expected_hash.as_str())
+                && let Some(newest) = heads.iter().max_by_key(|h| h.seq)
+            {
+                return Err(LocalError::Exit {
+                    code: PacketVerifyExit::Failed.exit_code(),
+                    stderr: format!(
+                        "FAILED: outside copy has spend receipts for profile {pid} (hash {expected_hash}, \
+                         up to receipt {} / {}) which is missing from the packet.",
+                        newest.seq, newest.hash
+                    ),
+                });
+            }
+        }
+    }
+
     let mut copy_notes = Vec::new();
     let mut all_profiles_covered = !packet_chains.is_empty();
 

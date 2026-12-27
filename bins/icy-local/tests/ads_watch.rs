@@ -3250,3 +3250,215 @@ async fn review_watcher_reconciliation_rollback_alert_retry_and_profile_limit() 
     assert_eq!(filtered.findings.len(), 1);
     assert_eq!(filtered.findings[0].profile_id, PROFILE_ID);
 }
+
+#[tokio::test]
+async fn review_check_copy_omitted_profile_fork_and_audit_verify_spend_integrity() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key_dir = tmp.path().join("keys");
+    let (device, _) = DeviceKeyPair::load_or_generate(&key_dir, Some("dev-f10")).unwrap();
+    let (spend_kp, _) = SpendReceiptKeyPair::load_or_generate(&key_dir).unwrap();
+    let db_path = tmp.path().join("icy.db");
+
+    // 0. Public spend_receipt.json metadata should be created alongside spend_receipt.key.
+    assert!(
+        key_dir.join("spend_receipt.json").is_file(),
+        "SpendReceiptKeyPair::load_or_generate must write public spend_receipt.json metadata"
+    );
+
+    let store = SqliteStore::open(&db_path)
+        .await
+        .unwrap()
+        .with_receipts(
+            icy_receipt::ReceiptSigner::new(device.signing_key().clone()),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Append 3 spend receipts for PROFILE_ID and 1 for a second profile "prof-other-2".
+    let mut p1_heads = Vec::new();
+    for dollars in ["100.00", "110.00", "120.00"] {
+        let (seq, hash) = append_test_spend_receipt(
+            &store,
+            &spend_kp,
+            PROFILE_ID,
+            "campaign_management-update_campaign_budget",
+            budget_update_args("camp-1", dollars),
+            "succeeded",
+        )
+        .await;
+        p1_heads.push(SpendReceiptCopyHead {
+            key_id: spend_kp.key_id(),
+            profile_hash: spend_receipt_profile_hash(PROFILE_ID),
+            seq: u64::try_from(seq).unwrap(),
+            hash,
+        });
+    }
+    let (seq_p2, hash_p2) = append_test_spend_receipt(
+        &store,
+        &spend_kp,
+        "prof-other-2",
+        "campaign_management-update_campaign_budget",
+        budget_update_args("camp-2", "200.00"),
+        "succeeded",
+    )
+    .await;
+    let p2_head = SpendReceiptCopyHead {
+        key_id: spend_kp.key_id(),
+        profile_hash: spend_receipt_profile_hash("prof-other-2"),
+        seq: u64::try_from(seq_p2).unwrap(),
+        hash: hash_p2,
+    };
+
+    let p1_rows = store
+        .export_spend_receipts(&icy_store_sqlite::ads::SpendReceiptExportFilter {
+            pinned_profile_id: Some(PROFILE_ID.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let p1_signed: Vec<_> = p1_rows
+        .iter()
+        .map(|r| icy_guard::spend_receipt::receipt_from_row(r).unwrap())
+        .collect();
+    let p1_packet = tmp.path().join("p1-only.jsonl");
+    std::fs::write(&p1_packet, format_receipts_ndjson(&p1_signed).unwrap()).unwrap();
+    let p1_mid_packet = tmp.path().join("p1-mid.jsonl");
+    std::fs::write(
+        &p1_mid_packet,
+        format_receipts_ndjson(&p1_signed[1..]).unwrap(),
+    )
+    .unwrap();
+
+    let verifier = HardwareFido2Verifier;
+
+    // 1. Unfiltered verify-receipts --check-copy (profile_id = None) MUST fail when outside copy
+    //    contains a profile ("prof-other-2") completely omitted from the packet!
+    let mut all_heads = p1_heads.clone();
+    all_heads.push(p2_head.clone());
+    let omitted_args = VerifyReceiptsArgs {
+        packet: p1_packet,
+        pubkey_b64url: spend_kp.public_key_b64url(),
+        approver_keys: None,
+        profile_id: None,
+        expect_head: None,
+        check_copy: true,
+        config: tmp.path().join("icy.toml"),
+    };
+    let omitted_rep =
+        icy_local::ads::cli::verify_receipts_report(&omitted_args, &verifier).unwrap();
+    let omitted_err = icy_local::ads::cli::verify_receipts_with_copy_heads(
+        &omitted_args,
+        &omitted_rep,
+        &spend_kp.key_id(),
+        &all_heads,
+    )
+    .expect_err("unfiltered --check-copy must fail when outside copy has an omitted profile");
+    assert!(matches!(omitted_err, LocalError::Exit { code: 1, .. }));
+
+    // 2. Duplicate seq with conflicting hashes in outside copy (chain fork) MUST fail even on mid-chain packet!
+    let mut forked_heads = p1_heads.clone();
+    forked_heads.push(SpendReceiptCopyHead {
+        key_id: spend_kp.key_id(),
+        profile_hash: spend_receipt_profile_hash(PROFILE_ID),
+        seq: p1_heads[0].seq,
+        hash: "e".repeat(64),
+    });
+    let mid_args = VerifyReceiptsArgs {
+        packet: p1_mid_packet,
+        pubkey_b64url: spend_kp.public_key_b64url(),
+        approver_keys: None,
+        profile_id: Some(PROFILE_ID.to_owned()),
+        expect_head: None,
+        check_copy: true,
+        config: tmp.path().join("icy.toml"),
+    };
+    let mid_rep = icy_local::ads::cli::verify_receipts_report(&mid_args, &verifier).unwrap();
+    let fork_err = icy_local::ads::cli::verify_receipts_with_copy_heads(
+        &mid_args,
+        &mid_rep,
+        &spend_kp.key_id(),
+        &forked_heads,
+    )
+    .expect_err("duplicate seq with conflicting hashes in outside copy must fail");
+    assert!(matches!(fork_err, LocalError::Exit { code: 1, .. }));
+
+    let main_head = store.last_receipt().await.unwrap().expect("main head");
+    store.close().await;
+
+    // 3. audit verify MUST verify spend_receipts.payload_jcs digest + Ed25519 signature (using public
+    //    spend_receipt.json even if spend_receipt.key is removed!) and per-profile genesis chain!
+    //    First test: delete seq=1..2 on PROFILE_ID leaving only seq=3 (whose hash matches outside head [p1_heads[2]]).
+    let db_trunc_start = tmp.path().join("icy-trunc-start.db");
+    std::fs::copy(&db_path, &db_trunc_start).unwrap();
+    {
+        let ts = SqliteStore::open(&db_trunc_start).await.unwrap();
+        sqlx::query("DROP TRIGGER trg_spend_receipts_no_delete")
+            .execute(ts.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM spend_receipts WHERE seq IN (?1, ?2)")
+            .bind(p1_heads[0].seq.cast_signed())
+            .bind(p1_heads[1].seq.cast_signed())
+            .execute(ts.pool())
+            .await
+            .unwrap();
+        ts.close().await;
+    }
+    let trunc_start_err = verify_log_with_spend_copy(
+        &db_trunc_start,
+        &key_dir,
+        vec![device.verifying_key()],
+        Some(Ok(vec![main_head.clone()])),
+        Some(Ok(vec![p1_heads[2].clone(), p2_head.clone()])),
+        false,
+    )
+    .await
+    .expect_err("deleting seq 1..2 from spend_receipts must fail audit verify even when seq 3 matches outside head");
+    assert!(matches!(trunc_start_err, LocalError::Exit { code: 1, .. }));
+
+    //    Second test: tamper payload_jcs in place while leaving payload_sha256 column untouched!
+    let db_tamper_jcs = tmp.path().join("icy-tamper-jcs.db");
+    std::fs::copy(&db_path, &db_tamper_jcs).unwrap();
+    {
+        let ts = SqliteStore::open(&db_tamper_jcs).await.unwrap();
+        sqlx::query("DROP TRIGGER trg_spend_receipts_no_update")
+            .execute(ts.pool())
+            .await
+            .unwrap();
+        let orig_jcs: String =
+            sqlx::query_scalar("SELECT payload_jcs FROM spend_receipts WHERE seq = ?1")
+                .bind(p1_heads[0].seq.cast_signed())
+                .fetch_one(ts.pool())
+                .await
+                .unwrap();
+        let tampered_jcs = orig_jcs.replace("\"value\":100", "\"value\":99999");
+        assert_ne!(orig_jcs, tampered_jcs);
+        sqlx::query("UPDATE spend_receipts SET payload_jcs = ?1 WHERE seq = ?2")
+            .bind(tampered_jcs)
+            .bind(p1_heads[0].seq.cast_signed())
+            .execute(ts.pool())
+            .await
+            .unwrap();
+        ts.close().await;
+    }
+    // Verify using a public-only key directory (ONLY spend_receipt.json, NO private spend_receipt.key!).
+    let pub_only_dir = tmp.path().join("pub-only-keys");
+    std::fs::create_dir_all(&pub_only_dir).unwrap();
+    std::fs::copy(
+        key_dir.join("spend_receipt.json"),
+        pub_only_dir.join("spend_receipt.json"),
+    )
+    .unwrap();
+    let tamper_jcs_err = verify_log_with_spend_copy(
+        &db_tamper_jcs,
+        &pub_only_dir,
+        vec![device.verifying_key()],
+        Some(Ok(vec![main_head])),
+        Some(Ok(all_heads)),
+        false,
+    )
+    .await
+    .expect_err("tampered spend_receipts.payload_jcs must fail audit verify");
+    assert!(matches!(tamper_jcs_err, LocalError::Exit { code: 1, .. }));
+}

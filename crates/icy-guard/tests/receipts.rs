@@ -1791,3 +1791,118 @@ fn stage_seen_values_bound_to_hardware_challenge_and_preflight_context() {
         ReceiptError::Fido2(Fido2Error::AssertionVerifyFailed)
     ));
 }
+
+#[test]
+fn review_packet_without_approver_keys_rejects_at_flag_trailing_bytes_and_bad_client_data() {
+    let sk = gateway_key(0x7A);
+    let vk = sk.verifying_key();
+    let key_id = spend_receipt_key_id(&vk);
+    let verifier = SoftwareFido2Verifier;
+    let bundle_sha = sha256_hex(b"policy-bundle-v1");
+    let (p256_sk, _) = p256_key(0x7B);
+    let cred_id = URL_SAFE_NO_PAD.encode(b"cred-envelope-check");
+
+    let args = json!({"campaign_id": "camp-100", "new_budget_cents": 15000});
+    let args_sha = canonical_jcs_sha256(&args).unwrap();
+    let base_approval = make_webauthn_approval(&HardwareApprovalParams {
+        stage_id: "stage-env-1",
+        args_sha256: &args_sha,
+        policy_bundle_sha256: &bundle_sha,
+        cred_id: &cred_id,
+        p256_sk: &p256_sk,
+        nonce: [0x33u8; 32],
+        flags: 0x01 | 0x04,
+        sign_count: 1,
+    });
+
+    // Helper: verify packet WITHOUT --approver-keys (empty map) and require Err (exit 1, NOT exit 2).
+    let verify_no_keys = |approval: ApprovalRecord| {
+        let payload = make_staged_payload("rec-env", "prof-1", None, 15000, approval);
+        let signed = sign_receipt(payload, &sk, &key_id).unwrap();
+        let ndjson = format_receipts_ndjson(&[signed]).unwrap();
+        verify_packet_str(&ndjson, &vk, &verifier, &PacketVerifyOptions::default())
+    };
+
+    // 1. AT=1 (0x40) flag set in authenticatorData MUST fail with exit 1 even without approver keys!
+    let mut at_approval = base_approval.clone();
+    let mut bad_ad = URL_SAFE_NO_PAD
+        .decode(
+            &at_approval
+                .fido2
+                .as_ref()
+                .unwrap()
+                .authenticator_data_b64url,
+        )
+        .unwrap();
+    bad_ad[32] |= 0x40; // AT flag
+    at_approval
+        .fido2
+        .as_mut()
+        .unwrap()
+        .authenticator_data_b64url = URL_SAFE_NO_PAD.encode(&bad_ad);
+    assert!(
+        verify_no_keys(at_approval).is_err(),
+        "AT=1 flag must fail closed even without --approver-keys"
+    );
+
+    // 2. Trailing junk bytes on authenticatorData (with ED=0) MUST fail with exit 1!
+    let mut trailing_approval = base_approval.clone();
+    let mut trailing_ad = URL_SAFE_NO_PAD
+        .decode(
+            &trailing_approval
+                .fido2
+                .as_ref()
+                .unwrap()
+                .authenticator_data_b64url,
+        )
+        .unwrap();
+    trailing_ad.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    trailing_approval
+        .fido2
+        .as_mut()
+        .unwrap()
+        .authenticator_data_b64url = URL_SAFE_NO_PAD.encode(&trailing_ad);
+    assert!(
+        verify_no_keys(trailing_approval).is_err(),
+        "trailing authData bytes must fail closed even without --approver-keys"
+    );
+
+    // 3. Evil clientDataJSON (wrong origin / wrong challenge / wrong type / crossOrigin) MUST fail!
+    for bad_cd in [
+        json!({
+            "type": "webauthn.create",
+            "challenge": URL_SAFE_NO_PAD.encode([0x11u8; 32]),
+            "origin": "http://localhost:8737",
+            "crossOrigin": false
+        }),
+        json!({
+            "type": "webauthn.get",
+            "challenge": URL_SAFE_NO_PAD.encode([0x11u8; 32]),
+            "origin": "https://evil.example",
+            "crossOrigin": false
+        }),
+        json!({
+            "type": "webauthn.get",
+            "challenge": URL_SAFE_NO_PAD.encode([0x00u8; 32]),
+            "origin": "http://localhost:8737",
+            "crossOrigin": false
+        }),
+    ] {
+        let mut cd_approval = base_approval.clone();
+        cd_approval.fido2.as_mut().unwrap().client_data_json_b64url =
+            Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&bad_cd).unwrap()));
+        assert!(
+            verify_no_keys(cd_approval).is_err(),
+            "malformed/mismatched clientDataJSON {bad_cd} must fail closed without --approver-keys"
+        );
+    }
+
+    // 4. Non-DER signature bytes MUST fail with exit 1 even without --approver-keys!
+    let mut bad_sig_approval = base_approval;
+    bad_sig_approval.fido2.as_mut().unwrap().signature_b64url =
+        URL_SAFE_NO_PAD.encode([0x01, 0x02, 0x03]);
+    assert!(
+        verify_no_keys(bad_sig_approval).is_err(),
+        "non-DER signature must fail closed without --approver-keys"
+    );
+}

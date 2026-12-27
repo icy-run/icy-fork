@@ -466,7 +466,7 @@ impl<'de> Visitor<'de> for ClientDataVisitor {
     }
 }
 
-fn verify_webauthn_client_data(
+pub(crate) fn verify_webauthn_client_data(
     client_data_json: &[u8],
     expected_challenge: &[u8; 32],
     rp_id: &str,

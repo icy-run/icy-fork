@@ -52,6 +52,10 @@ pub const AUDIT_HMAC_KEY_FILENAME: &str = "audit-hmac.key";
 /// without a domain prefix.
 pub const SPEND_RECEIPT_KEY_FILENAME: &str = "spend_receipt.key";
 
+/// Default filename for public Amazon Ads spend-receipt verifying-key metadata (`key_id` +
+/// `pubkey_b64url`, never holding private key bytes) stored beside [`SPEND_RECEIPT_KEY_FILENAME`].
+pub const SPEND_RECEIPT_META_FILENAME: &str = "spend_receipt.json";
+
 /// Keyed hash for the argument digests in audit rows that leave this device.
 ///
 /// A plain SHA-256 of arguments with a short hidden field can be guessed. This one can't be
@@ -560,9 +564,14 @@ impl SpendReceiptKeyPair {
     /// Loads `dir/spend_receipt.key` if present, or atomically generates and persists a fresh `0600`
     /// key inside `dir` (`0700`) without ever overwriting a concurrently created key.
     ///
+    /// Also ensures public verifying-key metadata (`spend_receipt.json`, containing ONLY `key_id`
+    /// and `pubkey_b64url`) is persisted alongside the key so read-only verification commands can
+    /// verify signatures without opening the private key.
+    ///
     /// Returns `(keypair, created_new)`.
     pub fn load_or_generate(dir: &Path) -> LocalResult<(Self, bool)> {
         if let Some(kp) = Self::load_optional_from_dir(dir)? {
+            kp.ensure_public_metadata(dir)?;
             return Ok((kp, false));
         }
         create_private_dir(dir)?;
@@ -574,6 +583,7 @@ impl SpendReceiptKeyPair {
 
         match create_secret_file_0600_exclusive(&key_path, pem.as_bytes())? {
             true => {
+                kp.ensure_public_metadata(dir)?;
                 tracing::info!(
                     key_id = %kp.key_id(),
                     key_path = %key_path.display(),
@@ -581,8 +591,26 @@ impl SpendReceiptKeyPair {
                 );
                 Ok((kp, true))
             }
-            false => Ok((Self::load_from_dir(dir)?, false)),
+            false => {
+                let loaded = Self::load_from_dir(dir)?;
+                loaded.ensure_public_metadata(dir)?;
+                Ok((loaded, false))
+            }
         }
+    }
+
+    fn ensure_public_metadata(&self, dir: &Path) -> LocalResult<()> {
+        let meta_path = dir.join(SPEND_RECEIPT_META_FILENAME);
+        if fs::symlink_metadata(&meta_path).is_ok() {
+            return Ok(());
+        }
+        let body = serde_json::json!({
+            "key_id": self.key_id(),
+            "pubkey_b64url": self.public_key_b64url(),
+        });
+        let raw = serde_json::to_string_pretty(&body)?;
+        let _ = create_secret_file_0600_exclusive(&meta_path, raw.as_bytes())?;
+        Ok(())
     }
 }
 
