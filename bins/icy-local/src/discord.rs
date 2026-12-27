@@ -245,6 +245,17 @@ impl DiscordChannel {
         .map_err(|e| failed(e.to_string()))
     }
 
+    /// Sends a one-way operational alert to the configured Discord channel with mentions disabled.
+    pub(crate) async fn send_alert(&self, message: &str) -> LocalResult<()> {
+        let body = json!({
+            "content": format!("```\n{}\n```", clip(message, 1800)),
+            "allowed_mentions": { "parse": [] },
+        });
+        self.post(&format!("/channels/{}/messages", self.channel_id), &body)
+            .await
+            .map_err(|e| LocalError::Gateway(format!("could not post alert on Discord: {e}")))
+    }
+
     /// Applies an `INTERACTION_CREATE`. `None` if it is not a button on one of icy's questions.
     fn apply_tap(&self, approvals: &ApprovalController, tap: &Value) -> Option<Tap> {
         // Type 3 is a tap on a message component.

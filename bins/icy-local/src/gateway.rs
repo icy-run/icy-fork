@@ -298,11 +298,13 @@ pub struct GatewayRuntimeHandle {
     telegram_task: Option<TelegramTaskHandle>,
     slack_task: Option<SlackTaskHandle>,
     discord_task: Option<DiscordTaskHandle>,
+    ads_watch_task: Option<crate::ads::AdsWatchTaskHandle>,
 }
 
 impl GatewayRuntimeHandle {
     /// Gracefully shuts down background tasks (flushing pending audit batches if connected).
     pub async fn shutdown(&mut self) {
+        self.ads_watch_task = None;
         self.telegram_task = None;
         self.slack_task = None;
         self.discord_task = None;
@@ -1473,8 +1475,19 @@ impl Gateway {
                 .unwrap_or([0u8; 32]),
             )
         };
+        let receipts_outside_copy = pdp.bundle().config.receipts.is_some();
         let ads_service = match ads_config_opt {
             Some(ads_cfg) => {
+                if ads_opts.alert_sink.is_none() {
+                    ads_opts.alert_sink = Some(Arc::new(crate::ads::IcyAlertChannels {
+                        slack: slack.clone(),
+                        telegram: telegram.clone(),
+                        discord: discord.clone(),
+                    }));
+                }
+                if receipts_outside_copy {
+                    ads_opts.outside_copy_configured = true;
+                }
                 let (svc, recovery) = AdsService::start(
                     ads_cfg,
                     store.clone(),
@@ -1500,6 +1513,7 @@ impl Gateway {
             }
             None => None,
         };
+        let ads_watch_task = ads_service.as_ref().map(|svc| svc.spawn_outside_watcher());
 
         let used_yeses = Arc::new(held::UsedYeses::beside(freeze_latch.state_file())?);
         let mut held_reports = None;
@@ -1631,6 +1645,7 @@ impl Gateway {
                 telegram_task,
                 slack_task,
                 discord_task,
+                ads_watch_task,
             },
         ))
     }

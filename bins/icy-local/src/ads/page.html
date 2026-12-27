@@ -115,6 +115,7 @@
   <p class="subtitle">Local hardware security-key approvals and FIDO2 enrolment (RP ID: <code>localhost</code>).</p>
 
   <div id="host-warning" class="warn hidden"></div>
+  <div id="outside-copy-warning" class="warn hidden">No outside copy of spend receipts is set up. Configure [receipts] in icy.toml to copy receipt heads to a private GitHub repository.</div>
 
   <section class="card">
     <h2>Operator Session</h2>
@@ -155,6 +156,20 @@
   </section>
 
   <section class="card">
+    <h2>Outside-Change Watch (Read-Only)</h2>
+    <div class="row">
+      <div class="field">
+        <p id="watch-summary" class="muted">Enter the admin password and click Refresh to inspect outside-change watch status.</p>
+      </div>
+      <div>
+        <button id="btn-watch-check" type="button">Run Read-Only Check Now</button>
+      </div>
+    </div>
+    <div id="watch-accounts-container"></div>
+    <div id="watch-findings-container"></div>
+  </section>
+
+  <section class="card">
     <h2>Activity</h2>
     <pre id="log" class="mono">Ready.</pre>
   </section>
@@ -165,14 +180,19 @@
   "use strict";
 
   var hostWarning = document.getElementById("host-warning");
+  var outsideCopyWarning = document.getElementById("outside-copy-warning");
   var adminTokenInput = document.getElementById("admin-token");
   var approverIdInput = document.getElementById("approver-id");
   var newApproverInput = document.getElementById("new-approver-id");
   var refreshBtn = document.getElementById("btn-refresh");
   var enrollBtn = document.getElementById("btn-enroll");
+  var watchCheckBtn = document.getElementById("btn-watch-check");
   var stagesEmpty = document.getElementById("stages-empty");
   var stagesContainer = document.getElementById("stages-container");
   var keysContainer = document.getElementById("keys-container");
+  var watchSummary = document.getElementById("watch-summary");
+  var watchAccountsContainer = document.getElementById("watch-accounts-container");
+  var watchFindingsContainer = document.getElementById("watch-findings-container");
   var logEl = document.getElementById("log");
 
   var activeKeyCount = 0;
@@ -502,6 +522,116 @@
     keysContainer.appendChild(table);
   }
 
+  function renderOutsideChanges(report) {
+    clearNode(watchAccountsContainer);
+    clearNode(watchFindingsContainer);
+    if (!report) {
+      return;
+    }
+
+    if (report.outside_copy_configured) {
+      outsideCopyWarning.classList.add("hidden");
+    } else {
+      outsideCopyWarning.classList.remove("hidden");
+      outsideCopyWarning.textContent =
+        String(report.outside_copy_notice || "No outside copy of spend receipts is set up.");
+    }
+
+    var accounts = Array.isArray(report.accounts) ? report.accounts : [];
+    var findings = Array.isArray(report.findings) ? report.findings : [];
+    var tampered = Number(report.tampered_rows || 0);
+    watchSummary.textContent =
+      "Check interval: " +
+      String(report.outside_check_secs || 0) +
+      "s | " +
+      String(report.outside_copy_notice || "") +
+      (tampered > 0 ? " | TAMPERED RECORDS: " + String(tampered) : "");
+
+    if (accounts.length > 0) {
+      var acctTable = document.createElement("table");
+      var acctThead = document.createElement("thead");
+      var acctHeadRow = document.createElement("tr");
+      ["Account / Profile", "Status", "Last Full Check (UTC)", "Detail"].forEach(function (h) {
+        var th = document.createElement("th");
+        th.textContent = h;
+        acctHeadRow.appendChild(th);
+      });
+      acctThead.appendChild(acctHeadRow);
+      acctTable.appendChild(acctThead);
+
+      var acctTbody = document.createElement("tbody");
+      accounts.forEach(function (a) {
+        var tr = document.createElement("tr");
+        tr.appendChild(
+          textCell(String(a.account_handle || "") + " (profile " + String(a.profile_id || "") + ")")
+        );
+        var bad =
+          !a.seal_valid ||
+          a.status === "changes_detected" ||
+          a.status === "incomplete" ||
+          a.status === "check_failed" ||
+          a.status === "tampered";
+        tr.appendChild(
+          textCell(
+            String(a.status || "") + (a.seal_valid ? "" : " [SEAL INVALID]"),
+            bad ? "status-err" : "status-ok"
+          )
+        );
+        tr.appendChild(textCell(String(a.last_full_check_at_utc || "never"), "mono"));
+        tr.appendChild(textCell(String(a.detail || "")));
+        acctTbody.appendChild(tr);
+      });
+      acctTable.appendChild(acctTbody);
+      watchAccountsContainer.appendChild(acctTable);
+    }
+
+    if (findings.length === 0) {
+      var p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "No unexplained outside changes recorded.";
+      watchFindingsContainer.appendChild(p);
+      return;
+    }
+
+    var findTable = document.createElement("table");
+    var findThead = document.createElement("thead");
+    var findHeadRow = document.createElement("tr");
+    ["Seen (UTC)", "Account", "What", "Old", "New", "Seal"].forEach(function (h) {
+      var th = document.createElement("th");
+      th.textContent = h;
+      findHeadRow.appendChild(th);
+    });
+    findThead.appendChild(findHeadRow);
+    findTable.appendChild(findThead);
+
+    var findTbody = document.createElement("tbody");
+    findings.forEach(function (f) {
+      var tr = document.createElement("tr");
+      tr.appendChild(textCell(String(f.seen_at_utc || ""), "mono"));
+      tr.appendChild(textCell(String(f.account_handle || "")));
+      tr.appendChild(textCell(String(f.what || ""), "mono"));
+      tr.appendChild(textCell(String(f.old_value || ""), "mono"));
+      tr.appendChild(textCell(String(f.new_value || ""), "mono"));
+      tr.appendChild(
+        textCell(f.seal_valid ? "Valid" : "INVALID", f.seal_valid ? "status-ok" : "status-err")
+      );
+      findTbody.appendChild(tr);
+    });
+    findTable.appendChild(findTbody);
+    watchFindingsContainer.appendChild(findTable);
+  }
+
+  async function handleRunWatchCheck() {
+    try {
+      logLine("Running read-only outside-change check...");
+      var report = await apiJson("POST", "/v1/ads/outside-changes/check");
+      renderOutsideChanges(report);
+      logLine("Read-only outside-change check completed.");
+    } catch (err) {
+      logLine("Outside-change check failed: " + err.message);
+    }
+  }
+
   async function refreshAll() {
     try {
       var stagesResp = await apiJson("GET", "/v1/ads/stages");
@@ -511,6 +641,9 @@
       var keysResp = await apiJson("GET", "/v1/ads/keys");
       var keys = Array.isArray(keysResp) ? keysResp : (keysResp && keysResp.keys) || [];
       renderKeys(keys);
+
+      var watchResp = await apiJson("GET", "/v1/ads/outside-changes");
+      renderOutsideChanges(watchResp);
 
       logLine("Loaded " + stages.length + " staged item(s) and " + keys.length + " key(s).");
     } catch (err) {
@@ -672,6 +805,7 @@
 
   refreshBtn.addEventListener("click", refreshAll);
   enrollBtn.addEventListener("click", handleEnrollKey);
+  watchCheckBtn.addEventListener("click", handleRunWatchCheck);
 })();
 </script>
 </body>
