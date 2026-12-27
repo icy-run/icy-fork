@@ -44,7 +44,7 @@ use icy_guard::{
     PolicyTier, compute_approval_signing_digest, compute_credential_seal_digest,
     compute_key_enroll_signing_digest, compute_key_revoke_signing_digest,
     compute_policy_reload_signing_digest, compute_stage_reject_signing_digest,
-    compute_unfreeze_signing_digest, sha256_32,
+    compute_unfreeze_signing_digest,
 };
 use p256::ecdsa::VerifyingKey as P256VerifyingKey;
 use rand::Rng;
@@ -59,7 +59,7 @@ use webauthn_rs::prelude::{
     CreationChallengeResponse, Credential, ECDSACurve, ParsedAttestationData,
     RegisterPublicKeyCredential, Webauthn, WebauthnBuilder,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{LocalError, LocalResult};
 use crate::keys::DeviceKeyPair;
@@ -562,7 +562,7 @@ pub struct PasskeyManager {
     rp_origin: String,
     trust: Option<SecurityKeyTrustConfig>,
     seal_key: CredentialSealKey,
-    admin_token_sha256: Option<[u8; 32]>,
+    admin_token: Option<Zeroizing<Vec<u8>>>,
     verifier: HardwareFido2Verifier,
     pending_registrations: Mutex<BTreeMap<String, PendingRegistration>>,
 }
@@ -574,7 +574,7 @@ impl fmt::Debug for PasskeyManager {
             .field("rp_origin", &self.rp_origin)
             .field("has_trust_config", &self.trust.is_some())
             .field("seal_key", &self.seal_key)
-            .field("has_admin_token", &self.admin_token_sha256.is_some())
+            .field("has_admin_token", &self.admin_token.is_some())
             .finish()
     }
 }
@@ -601,17 +601,17 @@ impl PasskeyManager {
             .build()
             .map_err(|err| LocalError::Key(format!("failed to build WebAuthn RP: {err}")))?;
 
-        let admin_token_sha256 = admin_token
+        let admin_token = admin_token
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .map(|t| sha256_32(t.as_bytes()));
+            .map(|t| Zeroizing::new(t.as_bytes().to_vec()));
 
         Ok(Self {
             webauthn,
             rp_origin: rp_origin.to_owned(),
             trust,
             seal_key,
-            admin_token_sha256,
+            admin_token,
             verifier: HardwareFido2Verifier,
             pending_registrations: Mutex::new(BTreeMap::new()),
         })
@@ -1563,7 +1563,7 @@ impl PasskeyManager {
     }
 
     fn verify_admin_password(&self, provided: &str) -> LocalResult<()> {
-        let expected = self.admin_token_sha256.ok_or_else(|| {
+        let expected = self.admin_token.as_ref().ok_or_else(|| {
             LocalError::Denied(
                 "admin password is not configured; cannot bootstrap first hardware key".to_owned(),
             )
@@ -1572,8 +1572,7 @@ impl PasskeyManager {
         if trimmed.is_empty() {
             return Err(LocalError::Denied("missing admin password".to_owned()));
         }
-        let provided_hash = sha256_32(trimmed.as_bytes());
-        if !bool::from(provided_hash.ct_eq(&expected)) {
+        if !bool::from(trimmed.as_bytes().ct_eq(expected.as_slice())) {
             return Err(LocalError::Denied("invalid admin password".to_owned()));
         }
         Ok(())
@@ -1947,4 +1946,69 @@ fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
         Hmac::<Sha256>::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any length");
     mac.update(data);
     mac.finalize().into_bytes().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random_token_hex() -> String {
+        let mut bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut bytes);
+        hex::encode(bytes)
+    }
+
+    #[test]
+    fn verify_admin_password_matches_in_constant_time_and_redacts_debug() {
+        let device = DeviceKeyPair::generate("dev-passkey-pw");
+        let seal_key = CredentialSealKey::from_device_key(&device);
+        let token = random_token_hex();
+        let other = random_token_hex();
+        assert!(token != other, "two random test tokens must differ");
+
+        let mgr = PasskeyManager::new(
+            DEFAULT_WEBAUTHN_ORIGIN,
+            None,
+            seal_key.clone(),
+            Some(&format!("  {token}  ")),
+        )
+        .expect("passkey manager");
+
+        mgr.verify_admin_password_str(&token)
+            .expect("exact match succeeds");
+        mgr.verify_admin_password_str(&format!("\t{token}\n"))
+            .expect("trimmed match succeeds");
+        assert!(
+            mgr.verify_admin_password_str(&other)
+                .expect_err("wrong same-length token rejected")
+                .to_string()
+                .contains("invalid admin password")
+        );
+        assert!(
+            mgr.verify_admin_password_str(&token[..16])
+                .expect_err("wrong short token rejected")
+                .to_string()
+                .contains("invalid admin password")
+        );
+        assert!(
+            mgr.verify_admin_password_str("   ")
+                .expect_err("empty token rejected")
+                .to_string()
+                .contains("missing admin password")
+        );
+        let dbg = format!("{mgr:?}");
+        assert!(dbg.contains("has_admin_token: true"));
+        assert!(!dbg.contains(&token));
+
+        let unconfigured =
+            PasskeyManager::new(DEFAULT_WEBAUTHN_ORIGIN, None, seal_key, Some("   "))
+                .expect("unconfigured manager");
+        assert!(
+            unconfigured
+                .verify_admin_password_str(&token)
+                .expect_err("unconfigured token rejected")
+                .to_string()
+                .contains("admin password is not configured")
+        );
+    }
 }

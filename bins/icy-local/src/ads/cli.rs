@@ -818,6 +818,7 @@ mod tests {
         DerSignature, Signature as P256Signature, SigningKey as P256SigningKey,
         VerifyingKey as P256VerifyingKey,
     };
+    use rand::Rng as _;
     use serde_json::json;
     use sqlx::Row as _;
     use tempfile::tempdir;
@@ -1008,6 +1009,22 @@ mod tests {
         }
     }
 
+    fn random_nonce_32() -> [u8; 32] {
+        let mut nonce = [0u8; 32];
+        rand::rng().fill_bytes(&mut nonce);
+        nonce
+    }
+
+    fn random_p256_signing_key() -> P256SigningKey {
+        loop {
+            let mut key_bytes = [0u8; 32];
+            rand::rng().fill_bytes(&mut key_bytes);
+            if let Ok(sk) = P256SigningKey::from_bytes(&key_bytes.into()) {
+                return sk;
+            }
+        }
+    }
+
     fn make_auth_data(sign_count: u32) -> Vec<u8> {
         let mut buf = Vec::with_capacity(37);
         buf.extend_from_slice(&sha256_32(FIDO2_RP_ID.as_bytes()));
@@ -1164,12 +1181,12 @@ mod tests {
         let store = SqliteStore::open_in_memory().await.expect("in-memory db");
 
         // Enroll two P-256 keys in fido2_credentials: one later revoked, one active.
-        let sk_revoked = P256SigningKey::from_bytes(&[0x11u8; 32].into()).unwrap();
+        let sk_revoked = random_p256_signing_key();
         let pk_revoked_hex =
             hex::encode(sk_revoked.verifying_key().to_sec1_point(false).as_bytes());
         let cred_revoked = URL_SAFE_NO_PAD.encode(b"cred-revoked-1");
 
-        let sk_active = P256SigningKey::from_bytes(&[0x22u8; 32].into()).unwrap();
+        let sk_active = random_p256_signing_key();
         let pk_active_hex = hex::encode(sk_active.verifying_key().to_sec1_point(false).as_bytes());
         let cred_active = URL_SAFE_NO_PAD.encode(b"cred-active-2");
 
@@ -1208,7 +1225,7 @@ mod tests {
             &policy_bundle,
             &cred_revoked,
             &sk_revoked,
-            [0xAAu8; 32],
+            random_nonce_32(),
             1,
         );
         let p2 = build_payload(

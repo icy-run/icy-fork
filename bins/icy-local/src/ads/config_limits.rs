@@ -1239,15 +1239,12 @@ mod tests {
         let eff = &out.effective_config.accounts["acme"];
         assert!(
             eff.min_daily_budget_cents >= 2_000,
-            "effective min_daily_budget_cents must NEVER drop below sealed baseline 2000, got {}",
-            eff.min_daily_budget_cents
+            "effective min_daily_budget_cents must NEVER drop below sealed baseline 2000"
         );
         assert!(
             eff.min_daily_budget_cents <= eff.max_daily_budget_cents
                 && eff.max_daily_budget_cents <= 5_000,
-            "effective [min, max] must stay within sealed [2000, 5000], got [{}, {}]",
-            eff.min_daily_budget_cents,
-            eff.max_daily_budget_cents
+            "effective [min, max] must stay within sealed [2000, 5000]"
         );
 
         // Also check the inverse case: cand sets min=6000, max=7000 (both above sealed max 5000).
@@ -1271,9 +1268,7 @@ mod tests {
             eff_h.min_daily_budget_cents >= 2_000
                 && eff_h.min_daily_budget_cents <= eff_h.max_daily_budget_cents
                 && eff_h.max_daily_budget_cents <= 5_000,
-            "effective [min, max] must stay within sealed [2000, 5000], got [{}, {}]",
-            eff_h.min_daily_budget_cents,
-            eff_h.max_daily_budget_cents
+            "effective [min, max] must stay within sealed [2000, 5000]"
         );
 
         // CA hash transitioning None -> Some must also be flagged and disable new enrolments.
