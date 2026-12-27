@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::bid_cap::CampaignBidSettings;
+
 /// Cedar engine version recorded in spend receipts.
 pub const CEDAR_VERSION: &str = "4.16.0";
 
@@ -44,6 +46,13 @@ pub const MAX_SAFE_MONEY_CENTS: i64 = MAX_SAFE_JCS_INT;
 
 /// Minimum allowed target bid in integer cents (`$0.10`), matching the Cedar policy floor.
 pub const MIN_BID_CENTS: i64 = 10;
+
+/// Default maximum number of target bid increases allowed per account in any 24-hour window.
+pub const DEFAULT_MAX_ACCOUNT_BID_INCREASES_24H: i64 = 20;
+
+const fn default_max_account_bid_increases_24h() -> i64 {
+    DEFAULT_MAX_ACCOUNT_BID_INCREASES_24H
+}
 
 /// Stable error code returned to an agent when a guarded Amazon Ads call is staged.
 pub const ERROR_CODE_ADS_ACTION_STAGED: &str = "ICY_ACTION_STAGED";
@@ -434,6 +443,13 @@ pub struct AdsAccountLimits {
     pub max_daily_budget_cents: i64,
     /// Maximum permitted target CPC bid in integer cents.
     pub max_cpc_cents: i64,
+    /// Maximum cumulative budget increase across the whole account in any 24 hours (cents).
+    /// `None` means unset: every budget or bid increase is refused while decreases still work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_account_budget_increase_24h_cents: Option<i64>,
+    /// Maximum number of target bid increases across the whole account in any 24 hours (default 20).
+    #[serde(default = "default_max_account_bid_increases_24h")]
+    pub max_account_bid_increases_24h: i64,
 }
 
 /// Agent identity and pinning metadata used to build Cedar `Agent` and `AgentGroup` entities.
@@ -475,12 +491,30 @@ pub struct BudgetPreflight {
     pub max_daily_budget_cents: i64,
     /// Live current daily budget in cents (strictly positive; zero/missing fails closed).
     pub current_budget_cents: i64,
+    /// Live `monetaryBudget.ruleValue` in cents when a budget rule is active on Amazon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_rule_budget_cents: Option<i64>,
     /// Requested new daily budget in cents.
     pub new_budget_cents: i64,
+    /// Projected budget with an active budget rule scaled by `ruleValue / value` (rounded up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_rule_budget_cents: Option<i64>,
+    /// Effective new daily budget used for maximum-budget checks on increases
+    /// (`max(new_budget_cents, projected_rule_budget_cents)`).
+    pub effective_new_budget_cents: i64,
+    /// Effective positive daily budget increase in cents (`0` for decreases/no-ops).
+    pub effective_increase_cents: i64,
+    /// Signed budget change in cents (positive effective increase for increases, negative for decreases).
+    pub delta_cents: i64,
     /// Percentage delta in basis points, rounded away from zero (`1500` = +15.00%).
     pub delta_bps: i64,
     /// Projected rolling 24-hour cumulative positive budget increase in basis points.
     pub rolling_24h_increase_bps: i64,
+    /// Projected rolling 24-hour whole-account budget increase in cents.
+    pub account_budget_increase_24h_cents: i64,
+    /// Configured whole-account 24-hour budget increase cap in cents (`None` refuses all increases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_account_budget_increase_24h_cents: Option<i64>,
     /// Minimum ASIN days of supply from retail context.
     pub min_asin_days_of_supply: i64,
     /// Whether the advertised ASIN holds the buy box from retail context.
@@ -501,20 +535,36 @@ pub struct BidPreflight {
     pub target_id: String,
     /// Profile ID owning the target (from live Amazon read).
     pub target_profile_id: String,
-    /// Parent campaign identifier (from live Amazon read).
+    /// Parent campaign identifier (from target or resolved via parent ad group).
     pub campaign_id: String,
+    /// Parent ad group identifier when the target is an ad-group-level target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ad_group_id: Option<String>,
     /// Account maximum CPC bid in cents.
     pub max_cpc_cents: i64,
     /// Live current bid in cents (strictly positive; zero/missing fails closed).
     pub current_bid_cents: i64,
-    /// Requested new bid in cents.
+    /// Requested new base bid in cents.
     pub new_bid_cents: i64,
+    /// Worst-case effective bid in cents under live campaign strategy and adjustments (rounded up).
+    pub highest_possible_bid_cents: i64,
+    /// Live campaign `optimizations.bidSettings` used to compute `highest_possible_bid_cents`.
+    pub bid_settings: CampaignBidSettings,
+    /// Signed base bid change in cents (`new_bid_cents - current_bid_cents`).
+    pub delta_cents: i64,
     /// Signed percentage delta in basis points, rounded away from zero.
     pub delta_bps: i64,
     /// Magnitude of `delta_bps` (`delta_bps.abs()`), passed to Cedar.
     pub abs_delta_bps: i64,
     /// Number of bid updates recorded for this target in the trailing 24 hours.
     pub target_updates_24h: i64,
+    /// Number of bid increases already recorded across the whole account in the trailing 24 hours.
+    pub account_bid_increases_24h: i64,
+    /// Configured whole-account 24-hour bid increase count cap.
+    pub max_account_bid_increases_24h: i64,
+    /// Configured whole-account 24-hour budget increase cap (`None` refuses bid increases too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_account_budget_increase_24h_cents: Option<i64>,
     /// 14-day click count from retail context.
     pub lookback_14d_clicks: i64,
 }
@@ -591,6 +641,63 @@ impl AdsPreflight {
             Self::Budget(p) => p.delta_bps,
             Self::Bid(p) => p.delta_bps,
             Self::DeleteCampaign(_) => 0,
+        }
+    }
+
+    /// Returns the signed monetary change in cents (`0` for deletes and no-ops).
+    #[must_use]
+    pub const fn delta_cents(&self) -> i64 {
+        match self {
+            Self::Budget(p) => p.delta_cents,
+            Self::Bid(p) => p.delta_cents,
+            Self::DeleteCampaign(_) => 0,
+        }
+    }
+
+    /// Returns `true` if this mutation strictly increases the live budget or bid.
+    #[must_use]
+    pub const fn is_increase(&self) -> bool {
+        match self {
+            Self::Budget(p) => p.new_budget_cents > p.current_budget_cents,
+            Self::Bid(p) => p.new_bid_cents > p.current_bid_cents,
+            Self::DeleteCampaign(_) => false,
+        }
+    }
+
+    /// Returns `true` if this mutation strictly decreases the live budget or bid.
+    #[must_use]
+    pub const fn is_decrease(&self) -> bool {
+        match self {
+            Self::Budget(p) => p.new_budget_cents < p.current_budget_cents,
+            Self::Bid(p) => p.new_bid_cents < p.current_bid_cents,
+            Self::DeleteCampaign(_) => false,
+        }
+    }
+
+    /// Returns the staged live values shown to an approver and bound into the signed challenge.
+    #[must_use]
+    pub const fn seen_values(&self) -> Option<StageSeenValues> {
+        match self {
+            Self::Budget(p) => Some(StageSeenValues {
+                current_amount_cents: p.current_budget_cents,
+                highest_bid_cents: None,
+                rule_budget_cents: p.current_rule_budget_cents,
+            }),
+            Self::Bid(p) => Some(StageSeenValues {
+                current_amount_cents: p.current_bid_cents,
+                highest_bid_cents: Some(p.highest_possible_bid_cents),
+                rule_budget_cents: None,
+            }),
+            Self::DeleteCampaign(_) => None,
+        }
+    }
+
+    /// Returns the campaign bid settings for a bid preflight (`None` for budgets/deletes).
+    #[must_use]
+    pub const fn bid_settings(&self) -> Option<&CampaignBidSettings> {
+        match self {
+            Self::Bid(p) => Some(&p.bid_settings),
+            Self::Budget(_) | Self::DeleteCampaign(_) => None,
         }
     }
 }
@@ -682,20 +789,30 @@ pub struct LiveCampaignBudget {
     pub portfolio_id: Option<String>,
     /// Current daily monetary budget in exact integer cents.
     pub current_budget_cents: i64,
+    /// Current `monetaryBudget.ruleValue` in exact integer cents when a budget rule is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_rule_budget_cents: Option<i64>,
 }
 
-/// Live target bid read from Amazon Ads MCP (`query_target`).
+/// Live target bid read from Amazon Ads MCP (`query_target`, optional `query_ad_group`, and
+/// parent campaign's `optimizations.bidSettings`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveTargetBid {
     /// Target identifier returned by Amazon.
     pub target_id: String,
-    /// Parent campaign identifier returned by Amazon.
+    /// Parent campaign identifier (directly on target or resolved via `query_ad_group`).
     pub campaign_id: String,
+    /// Parent ad group identifier when the target is an ad-group-level target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ad_group_id: Option<String>,
     /// Profile identifier owning the target.
     pub profile_id: String,
     /// Current bid in exact integer cents.
     pub current_bid_cents: i64,
+    /// Live parent campaign `optimizations.bidSettings` (`None` fails closed during preflight).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bid_settings: Option<CampaignBidSettings>,
 }
 
 /// Classified delivery/execution outcome of an upstream Amazon Ads MCP write call.
@@ -875,6 +992,22 @@ pub trait GuardStateSource: Send + Sync {
         profile_id: &str,
         target_id: &str,
     ) -> Result<i64, GuardError>;
+
+    /// Returns the cumulative positive budget increase in cents across the whole account over
+    /// the trailing 24 hours (counting `EXECUTED`, `UNKNOWN`, and `IN_FLIGHT` attempts).
+    async fn account_budget_increase_24h_cents(
+        &self,
+        profile_id: &str,
+        sealed_handle_id: &str,
+    ) -> Result<i64, GuardError>;
+
+    /// Returns the count of target bid increases across the whole account over the trailing
+    /// 24 hours (counting `EXECUTED`, `UNKNOWN`, and `IN_FLIGHT` attempts).
+    async fn account_bid_increases_24h(
+        &self,
+        profile_id: &str,
+        sealed_handle_id: &str,
+    ) -> Result<i64, GuardError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,6 +1148,21 @@ impl fmt::Display for ApprovalMethod {
     }
 }
 
+/// Live numbers displayed to the approver at staging time and bound into the signed challenge
+/// (Item D: what the approver saw).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageSeenValues {
+    /// Live current budget or base bid in integer cents observed when staged.
+    pub current_amount_cents: i64,
+    /// Highest possible effective bid in integer cents for bid changes (`None` for budgets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highest_bid_cents: Option<i64>,
+    /// Live `monetaryBudget.ruleValue` in integer cents for budget changes when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_budget_cents: Option<i64>,
+}
+
 /// Human approval metadata embedded in [`SpendReceiptPayload`] for staged executions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1027,8 +1175,11 @@ pub struct ApprovalRecord {
     pub approver_id: String,
     /// UTC RFC 3339 timestamp when approval was verified.
     pub approved_at_utc: String,
-    /// Hex SHA-256 binding `(stage_id, canonical_args_sha256, policy_bundle_sha256)`.
+    /// Hex SHA-256 binding `(stage_id, canonical_args_sha256, policy_bundle_sha256, seen_values)`.
     pub challenge_sha256: String,
+    /// Live values shown to the approver and committed in `challenge_sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_values: Option<StageSeenValues>,
     /// Hardware FIDO2 assertion proof (`Some` for `"webauthn"` and `"ctap2"`, `None` for `"totp"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fido2: Option<Fido2AssertionRecord>,
@@ -1099,6 +1250,9 @@ pub struct ApprovalCounts {
     pub hardware_unchecked: usize,
     /// TOTP approvals (no hardware proof possible; reported explicitly).
     pub totp: usize,
+    /// Subset of TOTP approvals whose receipt lacked amount numbers to verify decrease-only rule.
+    #[serde(default)]
+    pub totp_amount_unknown: usize,
     /// Automatic (`AUTO_ALLOWED`, no approval) receipts.
     pub automatic: usize,
 }
@@ -1109,10 +1263,13 @@ pub struct ApprovalCounts {
 pub enum PacketVerifyExit {
     /// All gateway signatures, hash chains, and every hardware FIDO2 signature verified (`exit 0`).
     Verified,
-    /// Verification failed (bad signature, broken chain, empty packet, head mismatch, etc.; `exit 1`).
+    /// Verification failed (bad signature, broken chain, empty packet, head mismatch, TOTP increase; `exit 1`).
     Failed,
     /// Gateway signatures and chains passed, but at least one hardware approval lacked a key (`exit 2`).
     HardwareUnchecked,
+    /// Gateway signatures and chains passed, but at least one TOTP approval lacked amount numbers
+    /// to confirm it was a decrease (`exit 2`).
+    Unknown,
 }
 
 impl PacketVerifyExit {
@@ -1122,7 +1279,7 @@ impl PacketVerifyExit {
         match self {
             Self::Verified => 0,
             Self::Failed => 1,
-            Self::HardwareUnchecked => 2,
+            Self::HardwareUnchecked | Self::Unknown => 2,
         }
     }
 }
@@ -1385,8 +1542,19 @@ pub struct StageOutboxRow {
     pub schema_sha256: String,
     /// JSON array of matched policy `@id` strings.
     pub matched_policy_ids_json: String,
-    /// Hex SHA-256 binding `(stage_id, canonical_args_sha256, policy_bundle_sha256)`.
+    /// Hex SHA-256 binding `(stage_id, canonical_args_sha256, policy_bundle_sha256, seen_values)`.
     pub challenge_sha256: String,
+    /// Live current budget or bid in integer cents captured at staging time (Item D).
+    pub staged_current_amount_cents: i64,
+    /// Highest possible effective bid in integer cents captured at staging time (`None` for budgets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_highest_bid_cents: Option<i64>,
+    /// Live `monetaryBudget.ruleValue` in integer cents captured at staging time, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_rule_budget_cents: Option<i64>,
+    /// Serialized [`CampaignBidSettings`] captured at staging time for bid changes, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_bid_settings_json: Option<String>,
     /// Current lifecycle status.
     pub status: StageStatus,
     /// Creation timestamp (UTC RFC 3339).
@@ -1399,6 +1567,19 @@ pub struct StageOutboxRow {
     /// Secret-free reason recorded on rejection, failure, or unknown outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_reason: Option<String>,
+}
+
+impl StageOutboxRow {
+    /// Returns the [`StageSeenValues`] persisted with this staged item and committed in
+    /// `challenge_sha256`.
+    #[must_use]
+    pub const fn seen_values(&self) -> StageSeenValues {
+        StageSeenValues {
+            current_amount_cents: self.staged_current_amount_cents,
+            highest_bid_cents: self.staged_highest_bid_cents,
+            rule_budget_cents: self.staged_rule_budget_cents,
+        }
+    }
 }
 
 /// Lifecycle status of a row in `mutation_attempts`.
@@ -1480,6 +1661,9 @@ pub struct MutationAttemptRow {
     pub entity_id: String,
     /// Signed basis-point delta recorded at attempt start.
     pub delta_bps: i64,
+    /// Signed monetary change in cents (`> 0` for increases, `< 0` for decreases, `0` for no-op).
+    #[serde(default)]
+    pub delta_cents: i64,
     /// Canonical JCS arguments JSON.
     pub canonical_args_json: String,
     /// Hex SHA-256 of `canonical_args_json`.
@@ -1615,7 +1799,8 @@ pub fn compute_policy_bundle_sha256(auto_src: &str, stage_src: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Computes the stage-item challenge hash binding `stage_id`, canonical args, and policy bundle.
+/// Computes the legacy stage-item challenge hash binding `stage_id`, canonical args, and policy
+/// bundle (retained for legacy receipts without `seen_values` and unit helpers).
 #[must_use]
 pub fn compute_approval_challenge_sha256(
     stage_id: &str,
@@ -1628,6 +1813,35 @@ pub fn compute_approval_challenge_sha256(
     hasher.update(canonical_args_sha256.as_bytes());
     hasher.update(b"|");
     hasher.update(policy_bundle_sha256.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Computes the canonical stage-item challenge hash binding `stage_id`, canonical args, policy
+/// bundle, and every live value shown to the approver (`current_amount_cents`,
+/// `highest_bid_cents`, and `rule_budget_cents`).
+#[must_use]
+pub fn compute_stage_challenge_sha256(
+    stage_id: &str,
+    canonical_args_sha256: &str,
+    policy_bundle_sha256: &str,
+    seen: &StageSeenValues,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(stage_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(canonical_args_sha256.as_bytes());
+    hasher.update(b"|");
+    hasher.update(policy_bundle_sha256.as_bytes());
+    hasher.update(b"|cur=");
+    hasher.update(seen.current_amount_cents.to_string().as_bytes());
+    hasher.update(b"|max_bid=");
+    if let Some(hb) = seen.highest_bid_cents {
+        hasher.update(hb.to_string().as_bytes());
+    }
+    hasher.update(b"|rule=");
+    if let Some(rb) = seen.rule_budget_cents {
+        hasher.update(rb.to_string().as_bytes());
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -1968,6 +2182,12 @@ pub enum ReceiptError {
     /// Receipt approval record was internally inconsistent (e.g. missing FIDO2 block or wrong method).
     #[error("malformed approval record: {0}")]
     MalformedApproval(String),
+    /// A 6-digit TOTP code was used to approve a budget or bid increase (hardware key required).
+    #[error("TOTP approval forbidden for increase: {detail}")]
+    TotpIncreaseForbidden {
+        /// Secret-free explanation of the disallowed TOTP increase.
+        detail: String,
+    },
     /// Offline FIDO2 hardware assertion check failed.
     #[error("hardware FIDO2 verification failed: {0}")]
     Fido2(#[from] Fido2Error),

@@ -10,18 +10,22 @@ use icy_guard::args::{
     parse_decimal_to_cents, parse_guarded_args, parse_guarded_args_str,
     project_rolling_24h_increase_bps,
 };
+use icy_guard::bid_cap::{
+    BidStrategy, CampaignBidSettings, PlacementBidAdjustment, compute_effective_budget,
+    compute_highest_possible_bid_cents,
+};
 use icy_guard::policy::{
     AdsPolicyBundle, EMBEDDED_AUTO_POLICY_SRC, EMBEDDED_SCHEMA_SRC, EMBEDDED_STAGE_POLICY_SRC,
     ValidatedPolicySet, evaluate_single_tier,
 };
-use icy_guard::preflight::hydrate_preflight;
+use icy_guard::preflight::{check_account_increase_limits, hydrate_preflight};
 use icy_guard::{
     AdsAccountLimits, AdsAgentPrincipal, AdsPreflight, AmazonAdsClient, ArgsError, BidPreflight,
-    BudgetPreflight, CampaignRetailState, DeleteCampaignPreflight, GuardError, GuardOutcome,
-    GuardStateSource, LiveCampaignBudget, LiveTargetBid, MAX_SAFE_MONEY_CENTS, ParsedAdsRequest,
-    ParsedBidUpdate, ParsedBudgetUpdate, ParsedCampaignDelete, PolicyError, PolicyTier,
-    RetailContextSource, TargetRetailState, UpstreamWriteResult, compute_policy_bundle_sha256,
-    sha256_hex,
+    BudgetPreflight, CampaignRetailState, DEFAULT_MAX_ACCOUNT_BID_INCREASES_24H,
+    DeleteCampaignPreflight, GuardError, GuardOutcome, GuardStateSource, LiveCampaignBudget,
+    LiveTargetBid, MAX_SAFE_MONEY_CENTS, ParsedAdsRequest, ParsedBidUpdate, ParsedBudgetUpdate,
+    ParsedCampaignDelete, PolicyError, PolicyTier, RetailContextSource, TargetRetailState,
+    UpstreamWriteResult, compute_policy_bundle_sha256, sha256_hex,
 };
 use proptest::prelude::*;
 use rust_decimal::Decimal;
@@ -48,6 +52,8 @@ fn sample_limits() -> AdsAccountLimits {
         min_daily_budget_cents: 100,
         max_daily_budget_cents: 50_000,
         max_cpc_cents: 300,
+        max_account_budget_increase_24h_cents: Some(500_000),
+        max_account_bid_increases_24h: DEFAULT_MAX_ACCOUNT_BID_INCREASES_24H,
     }
 }
 
@@ -63,11 +69,18 @@ fn base_budget_preflight() -> BudgetPreflight {
         min_daily_budget_cents: 100,
         max_daily_budget_cents: 50_000,
         current_budget_cents: 10_000,
+        current_rule_budget_cents: None,
         new_budget_cents: 11_000,
+        projected_rule_budget_cents: None,
+        effective_new_budget_cents: 11_000,
+        effective_increase_cents: 1_000,
+        delta_cents: 1_000,
         delta_bps: 1_000,
         rolling_24h_increase_bps: 1_000,
         min_asin_days_of_supply: 30,
         has_buy_box: true,
+        account_budget_increase_24h_cents: 1_000,
+        max_account_budget_increase_24h_cents: Some(500_000),
     }
 }
 
@@ -79,13 +92,20 @@ fn base_bid_preflight() -> BidPreflight {
         target_id: "tgt-1".to_owned(),
         target_profile_id: PROFILE_ID.to_owned(),
         campaign_id: "camp-1".to_owned(),
+        ad_group_id: None,
         max_cpc_cents: 300,
         current_bid_cents: 100,
         new_bid_cents: 110,
+        highest_possible_bid_cents: 110,
+        bid_settings: CampaignBidSettings::manual_no_adjustments(),
+        delta_cents: 10,
         delta_bps: 1_000,
         abs_delta_bps: 1_000,
         target_updates_24h: 0,
         lookback_14d_clicks: 30,
+        account_bid_increases_24h: 0,
+        max_account_bid_increases_24h: DEFAULT_MAX_ACCOUNT_BID_INCREASES_24H,
+        max_account_budget_increase_24h_cents: Some(500_000),
     }
 }
 
@@ -722,8 +742,8 @@ fn embedded_bundle_hashes_and_validation_rules() {
         bundle.schema_sha256(),
         sha256_hex(EMBEDDED_SCHEMA_SRC.as_bytes())
     );
-    assert_eq!(bundle.auto().annotation_ids().len(), 6);
-    assert_eq!(bundle.stage().annotation_ids().len(), 6);
+    assert_eq!(bundle.auto().annotation_ids().len(), 8);
+    assert_eq!(bundle.stage().annotation_ids().len(), 8);
 
     // Missing @id annotation rejected.
     let no_id = r#"forbid (principal, action == Action::"postdelete_campaign", resource);"#;
@@ -814,6 +834,7 @@ fn budget_policy_boundaries_under_at_over() {
         let mut p = base.clone();
         p.current_budget_cents = 100;
         p.new_budget_cents = new_val;
+        p.effective_new_budget_cents = new_val;
         p.delta_bps = compute_delta_bps(100, new_val).unwrap();
         p.rolling_24h_increase_bps = p.delta_bps.max(0);
         let outcome = bundle
@@ -840,6 +861,7 @@ fn budget_policy_boundaries_under_at_over() {
         let mut p = base.clone();
         p.current_budget_cents = 49_000;
         p.new_budget_cents = new_val;
+        p.effective_new_budget_cents = new_val;
         p.delta_bps = compute_delta_bps(49_000, new_val).unwrap();
         p.rolling_24h_increase_bps = p.delta_bps.max(0);
         let outcome = bundle
@@ -883,6 +905,7 @@ fn budget_policy_boundaries_under_at_over() {
         p.max_daily_budget_cents = 500_000;
         p.current_budget_cents = 100_000;
         p.new_budget_cents = 120_009;
+        p.effective_new_budget_cents = 120_009;
         p.delta_bps = compute_delta_bps(100_000, 120_009).unwrap();
         assert_eq!(p.delta_bps, 2_001);
         p.rolling_24h_increase_bps = p.delta_bps;
@@ -898,6 +921,7 @@ fn budget_policy_boundaries_under_at_over() {
     for (delta, expect_stage) in [(-3_001, true), (-3_000, false), (-2_999, false)] {
         let mut p = base.clone();
         p.new_budget_cents = 7_000;
+        p.effective_new_budget_cents = 7_000;
         p.delta_bps = delta;
         p.rolling_24h_increase_bps = 0;
         let outcome = bundle
@@ -988,6 +1012,7 @@ fn budget_policy_boundaries_under_at_over() {
     for (new_val, delta) in [(10_000, 0), (9_000, -1_000)] {
         let mut p = base.clone();
         p.new_budget_cents = new_val;
+        p.effective_new_budget_cents = new_val;
         p.delta_bps = delta;
         p.rolling_24h_increase_bps = 0;
         p.min_asin_days_of_supply = 0;
@@ -1055,6 +1080,7 @@ fn bid_policy_boundaries_under_at_over() {
         let mut p = base.clone();
         p.current_bid_cents = 10;
         p.new_bid_cents = new_bid;
+        p.highest_possible_bid_cents = new_bid;
         let (d, ad) = compute_abs_delta_bps(10, new_bid).unwrap();
         p.delta_bps = d;
         p.abs_delta_bps = ad;
@@ -1071,6 +1097,7 @@ fn bid_policy_boundaries_under_at_over() {
         let mut p = base.clone();
         p.current_bid_cents = 290;
         p.new_bid_cents = new_bid;
+        p.highest_possible_bid_cents = new_bid;
         let (d, ad) = compute_abs_delta_bps(290, new_bid).unwrap();
         p.delta_bps = d;
         p.abs_delta_bps = ad;
@@ -1367,6 +1394,8 @@ struct FakeState {
     freeze: Result<bool, String>,
     rolling_24h_bps: Result<i64, String>,
     target_updates_24h: Result<i64, String>,
+    account_budget_increase_24h_cents: Result<i64, String>,
+    account_bid_increases_24h: Result<i64, String>,
 }
 
 impl Default for FakeState {
@@ -1375,6 +1404,8 @@ impl Default for FakeState {
             freeze: Ok(false),
             rolling_24h_bps: Ok(0),
             target_updates_24h: Ok(0),
+            account_budget_increase_24h_cents: Ok(0),
+            account_bid_increases_24h: Ok(0),
         }
     }
 }
@@ -1404,6 +1435,26 @@ impl GuardStateSource for FakeState {
     ) -> Result<i64, GuardError> {
         self.target_updates_24h.clone().map_err(GuardError::State)
     }
+
+    async fn account_budget_increase_24h_cents(
+        &self,
+        _profile_id: &str,
+        _sealed_handle_id: &str,
+    ) -> Result<i64, GuardError> {
+        self.account_budget_increase_24h_cents
+            .clone()
+            .map_err(GuardError::State)
+    }
+
+    async fn account_bid_increases_24h(
+        &self,
+        _profile_id: &str,
+        _sealed_handle_id: &str,
+    ) -> Result<i64, GuardError> {
+        self.account_bid_increases_24h
+            .clone()
+            .map_err(GuardError::State)
+    }
 }
 
 struct FakeAdsClient {
@@ -1421,6 +1472,7 @@ impl FakeAdsClient {
                 profile_id: PROFILE_ID.to_owned(),
                 portfolio_id: Some("port-1".to_owned()),
                 current_budget_cents: 10_000,
+                current_rule_budget_cents: None,
             },
         );
         let mut bids = BTreeMap::new();
@@ -1429,8 +1481,10 @@ impl FakeAdsClient {
             LiveTargetBid {
                 target_id: "tgt-1".to_owned(),
                 campaign_id: "camp-1".to_owned(),
+                ad_group_id: None,
                 profile_id: PROFILE_ID.to_owned(),
                 current_bid_cents: 100,
+                bid_settings: Some(CampaignBidSettings::manual_no_adjustments()),
             },
         );
         Self {
@@ -1751,4 +1805,336 @@ async fn preflight_and_evaluate_end_to_end_and_fail_closed_cases() {
         .await,
         Err(GuardError::Upstream(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Item A: Highest possible bid & budget ruleValue cap enforcement
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn highest_possible_bid_item_a_20_dollar_case_and_decreases_above_max_cpc() {
+    let bundle = AdsPolicyBundle::load_embedded().unwrap();
+    let authorizer = Authorizer::new();
+    let principal = sample_principal();
+    let state = FakeState::default();
+    let retail = FakeRetail::default();
+
+    let up_and_down_900 = CampaignBidSettings {
+        bid_strategy: BidStrategy::SalesUpAndDown,
+        placement_bid_adjustments: vec![PlacementBidAdjustment {
+            placement: "TOP_OF_SEARCH".to_owned(),
+            percentage: 900,
+        }],
+        audience_bid_adjustments: Vec::new(),
+        creative_bid_adjustments: Vec::new(),
+    };
+    assert_eq!(
+        compute_highest_possible_bid_cents(100, &up_and_down_900).unwrap(),
+        2_000,
+        "$1.00 with +900% and SALES_UP_AND_DOWN must be $20.00"
+    );
+
+    let client = FakeAdsClient::new();
+    {
+        let mut bids = client.bids.lock().unwrap();
+        let tgt = bids.get_mut("tgt-1").unwrap();
+        tgt.current_bid_cents = 95;
+        tgt.bid_settings = Some(up_and_down_900.clone());
+    }
+
+    // Increase $0.95 -> $1.00 (highest = $20.00): denied in BOTH tiers when max_cpc_cents = $19.99.
+    let parsed_inc = parse_guarded_args(
+        "update_target_bid",
+        &valid_bid_args(json!(1.00)),
+        ACCOUNT_ID,
+    )
+    .unwrap();
+    let mut limits = sample_limits();
+    limits.max_cpc_cents = 1_999;
+
+    let preflight_inc = hydrate_preflight(
+        &parsed_inc,
+        &principal,
+        &limits,
+        PROFILE_ID,
+        None,
+        &state,
+        &client,
+        &retail,
+    )
+    .await
+    .unwrap();
+    match &preflight_inc {
+        AdsPreflight::Bid(b) => {
+            assert_eq!(b.new_bid_cents, 100);
+            assert_eq!(b.highest_possible_bid_cents, 2_000);
+        }
+        other => panic!("expected Bid preflight, got {other:?}"),
+    }
+    assert_eq!(
+        bundle.evaluate(&principal, &preflight_inc).unwrap(),
+        GuardOutcome::HardDeny {
+            reason_ids: vec!["forbid-bid-increase-over-max-cpc".to_owned()],
+        }
+    );
+    let (req, entities) = bundle
+        .build_request_and_entities(&principal, &preflight_inc)
+        .unwrap();
+    assert_eq!(
+        evaluate_single_tier(&authorizer, bundle.stage(), &req, &entities),
+        Err(vec!["stage-forbid-bid-increase-over-max-cpc".to_owned()])
+    );
+
+    // At max_cpc_cents = $20.00 (2000 cents), increase is permitted.
+    limits.max_cpc_cents = 2_000;
+    let preflight_at_cap = hydrate_preflight(
+        &parsed_inc,
+        &principal,
+        &limits,
+        PROFILE_ID,
+        None,
+        &state,
+        &client,
+        &retail,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        bundle.evaluate(&principal, &preflight_at_cap).unwrap(),
+        GuardOutcome::AutoAllow { .. }
+    ));
+
+    // Decrease $1.10 -> $1.00 (highest = $20.00 > max_cpc_cents = $5.00): ALLOWED!
+    client
+        .bids
+        .lock()
+        .unwrap()
+        .get_mut("tgt-1")
+        .unwrap()
+        .current_bid_cents = 110;
+    limits.max_cpc_cents = 500;
+    let preflight_dec = hydrate_preflight(
+        &parsed_inc,
+        &principal,
+        &limits,
+        PROFILE_ID,
+        None,
+        &state,
+        &client,
+        &retail,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        bundle.evaluate(&principal, &preflight_dec).unwrap(),
+        GuardOutcome::AutoAllow { .. }
+    ));
+
+    // Larger decrease ($2.00 -> $1.00, -50%) above max_cpc_cents stages rather than hard-denying.
+    client
+        .bids
+        .lock()
+        .unwrap()
+        .get_mut("tgt-1")
+        .unwrap()
+        .current_bid_cents = 200;
+    let preflight_big_dec = hydrate_preflight(
+        &parsed_inc,
+        &principal,
+        &limits,
+        PROFILE_ID,
+        None,
+        &state,
+        &client,
+        &retail,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        bundle.evaluate(&principal, &preflight_big_dec).unwrap(),
+        GuardOutcome::StageRequired { .. }
+    ));
+
+    // Missing bid_settings fails closed.
+    client
+        .bids
+        .lock()
+        .unwrap()
+        .get_mut("tgt-1")
+        .unwrap()
+        .bid_settings = None;
+    assert!(matches!(
+        hydrate_preflight(
+            &parsed_inc,
+            &principal,
+            &limits,
+            PROFILE_ID,
+            None,
+            &state,
+            &client,
+            &retail,
+        )
+        .await,
+        Err(GuardError::Upstream(msg)) if msg.contains("bidSettings")
+    ));
+}
+
+#[tokio::test]
+async fn budget_rule_value_scales_max_budget_check_for_increases_and_allows_decreases() {
+    let bundle = AdsPolicyBundle::load_embedded().unwrap();
+    let authorizer = Authorizer::new();
+    let principal = sample_principal();
+    let state = FakeState::default();
+    let retail = FakeRetail::default();
+    let client = FakeAdsClient::new();
+
+    // Rounding up on non-integer ratio: 301 * 400 / 300 = 401.333... -> 402.
+    let eff = compute_effective_budget(300, Some(400), 301).unwrap();
+    assert_eq!(eff.effective_new_budget_cents, 402);
+
+    // Live budget $300.00, ruleValue $450.00 (1.5x). Increasing to $350.00 -> effective $525.00.
+    // max_daily_budget_cents = $500.00 -> HardDeny in BOTH tiers!
+    {
+        let mut budgets = client.budgets.lock().unwrap();
+        let camp = budgets.get_mut("camp-1").unwrap();
+        camp.current_budget_cents = 30_000;
+        camp.current_rule_budget_cents = Some(45_000);
+    }
+    let limits = sample_limits(); // max_daily_budget_cents = 50_000
+    let parsed_inc = parse_guarded_args(
+        "update_campaign_budget",
+        &valid_budget_args(json!(350.00)),
+        ACCOUNT_ID,
+    )
+    .unwrap();
+    let preflight_inc = hydrate_preflight(
+        &parsed_inc,
+        &principal,
+        &limits,
+        PROFILE_ID,
+        None,
+        &state,
+        &client,
+        &retail,
+    )
+    .await
+    .unwrap();
+    match &preflight_inc {
+        AdsPreflight::Budget(b) => {
+            assert_eq!(b.new_budget_cents, 35_000);
+            assert_eq!(b.current_rule_budget_cents, Some(45_000));
+            assert_eq!(b.effective_new_budget_cents, 52_500);
+        }
+        other => panic!("expected Budget preflight, got {other:?}"),
+    }
+    assert_eq!(
+        bundle.evaluate(&principal, &preflight_inc).unwrap(),
+        GuardOutcome::HardDeny {
+            reason_ids: vec!["forbid-budget-increase-over-max".to_owned()],
+        }
+    );
+    let (req, entities) = bundle
+        .build_request_and_entities(&principal, &preflight_inc)
+        .unwrap();
+    assert_eq!(
+        evaluate_single_tier(&authorizer, bundle.stage(), &req, &entities),
+        Err(vec!["stage-forbid-budget-increase-over-max".to_owned()])
+    );
+
+    // Decreasing $400.00 -> $350.00 with ruleValue $600.00 (effective $525.00 > $500.00): ALLOWED!
+    {
+        let mut budgets = client.budgets.lock().unwrap();
+        let camp = budgets.get_mut("camp-1").unwrap();
+        camp.current_budget_cents = 40_000;
+        camp.current_rule_budget_cents = Some(60_000);
+    }
+    let preflight_dec = hydrate_preflight(
+        &parsed_inc,
+        &principal,
+        &limits,
+        PROFILE_ID,
+        None,
+        &state,
+        &client,
+        &retail,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        bundle.evaluate(&principal, &preflight_dec).unwrap(),
+        GuardOutcome::AutoAllow { .. }
+    ));
+}
+
+#[test]
+fn whole_account_limits_item_b_require_budget_cap_before_any_increase_and_allow_decreases() {
+    let mut unset_limits = sample_limits();
+    unset_limits.max_account_budget_increase_24h_cents = None;
+
+    // Unset budget cap refuses BOTH budget increases AND bid increases, naming the setting.
+    let budget_inc = AdsPreflight::Budget(base_budget_preflight());
+    let err = check_account_increase_limits(&budget_inc, &unset_limits)
+        .expect_err("budget increase must be refused when account cap is unset");
+    assert!(
+        matches!(&err, GuardError::Config(msg) if msg.contains("max_account_budget_increase_24h_cents")),
+        "expected Config error naming max_account_budget_increase_24h_cents, got {err:?}"
+    );
+
+    let bid_inc = AdsPreflight::Bid(base_bid_preflight());
+    let err = check_account_increase_limits(&bid_inc, &unset_limits)
+        .expect_err("bid increase must be refused when account cap is unset");
+    assert!(
+        matches!(&err, GuardError::Config(msg) if msg.contains("max_account_budget_increase_24h_cents")),
+        "expected Config error naming max_account_budget_increase_24h_cents, got {err:?}"
+    );
+
+    // Decreases are still allowed even when the cap is unset.
+    let mut budget_dec = base_budget_preflight();
+    budget_dec.new_budget_cents = 9_000;
+    budget_dec.effective_new_budget_cents = 9_000;
+    budget_dec.effective_increase_cents = 0;
+    budget_dec.delta_cents = -1_000;
+    budget_dec.delta_bps = -1_000;
+    assert!(
+        check_account_increase_limits(&AdsPreflight::Budget(budget_dec), &unset_limits).is_ok()
+    );
+
+    let mut bid_dec = base_bid_preflight();
+    bid_dec.new_bid_cents = 90;
+    bid_dec.highest_possible_bid_cents = 90;
+    bid_dec.delta_cents = -10;
+    bid_dec.delta_bps = -1_000;
+    assert!(check_account_increase_limits(&AdsPreflight::Bid(bid_dec), &unset_limits).is_ok());
+
+    // Once set, enforces 24h account budget dollar cap (projected total already includes delta)
+    // and 24h account bid increase count.
+    let mut set_limits = sample_limits();
+    set_limits.max_account_budget_increase_24h_cents = Some(2_000);
+    set_limits.max_account_bid_increases_24h = 2;
+
+    let mut b_at = base_budget_preflight();
+    b_at.account_budget_increase_24h_cents = 2_000;
+    assert!(
+        check_account_increase_limits(&AdsPreflight::Budget(b_at.clone()), &set_limits).is_ok()
+    );
+
+    b_at.account_budget_increase_24h_cents = 2_001;
+    let err = check_account_increase_limits(&AdsPreflight::Budget(b_at), &set_limits)
+        .expect_err("projected 2001 > 2000 must fail");
+    assert!(
+        matches!(&err, GuardError::State(msg) if msg.contains("max_account_budget_increase_24h_cents")),
+        "expected State error naming max_account_budget_increase_24h_cents, got {err:?}"
+    );
+
+    let mut bid_at = base_bid_preflight();
+    bid_at.account_bid_increases_24h = 1;
+    assert!(check_account_increase_limits(&AdsPreflight::Bid(bid_at.clone()), &set_limits).is_ok());
+
+    bid_at.account_bid_increases_24h = 2;
+    let err = check_account_increase_limits(&AdsPreflight::Bid(bid_at), &set_limits)
+        .expect_err("projected 3 > 2 must fail");
+    assert!(
+        matches!(&err, GuardError::State(msg) if msg.contains("max_account_bid_increases_24h")),
+        "expected State error naming max_account_bid_increases_24h, got {err:?}"
+    );
 }

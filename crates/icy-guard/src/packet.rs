@@ -29,7 +29,7 @@ use crate::contracts::{
     Fido2Transport, PacketVerificationReport, PacketVerifyExit, ReceiptError, SignedSpendReceipt,
     compute_approval_signing_digest, sha256_32,
 };
-use crate::spend_receipt::verify_receipt;
+use crate::spend_receipt::{TotpReceiptDirection, classify_totp_receipt_direction, verify_receipt};
 
 /// Options controlling offline spend-receipt packet verification.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -260,6 +260,7 @@ pub fn verify_packet_reader<R: BufRead>(
             }
             Some(approval) => {
                 verify_and_count_approval(
+                    &receipt.payload,
                     approval,
                     fido2_verifier,
                     &options.approver_keys,
@@ -303,6 +304,8 @@ pub fn verify_packet_reader<R: BufRead>(
 
     let exit = if approvals.hardware_unchecked > 0 {
         PacketVerifyExit::HardwareUnchecked
+    } else if approvals.totp_amount_unknown > 0 {
+        PacketVerifyExit::Unknown
     } else {
         PacketVerifyExit::Verified
     };
@@ -318,6 +321,7 @@ pub fn verify_packet_reader<R: BufRead>(
 }
 
 fn verify_and_count_approval(
+    payload: &crate::contracts::SpendReceiptPayload,
     approval: &ApprovalRecord,
     fido2_verifier: &dyn Fido2AssertionVerifier,
     approver_keys: &BTreeMap<String, String>,
@@ -332,7 +336,18 @@ fn verify_and_count_approval(
 
     match method {
         ApprovalMethod::Totp => {
-            approvals.totp += 1;
+            match classify_totp_receipt_direction(payload) {
+                TotpReceiptDirection::ConfirmedDecrease => {
+                    approvals.totp += 1;
+                }
+                TotpReceiptDirection::MissingAmounts => {
+                    approvals.totp += 1;
+                    approvals.totp_amount_unknown += 1;
+                }
+                TotpReceiptDirection::IncreaseOrForbidden(detail) => {
+                    return Err(ReceiptError::TotpIncreaseForbidden { detail });
+                }
+            }
             Ok(())
         }
         ApprovalMethod::WebAuthn | ApprovalMethod::Ctap2 => {
@@ -625,6 +640,12 @@ pub fn format_verification_report(
         "TOTP (no hardware proof possible): {}",
         report.approvals.totp
     ));
+    if report.approvals.totp_amount_unknown > 0 {
+        lines.push(format!(
+            "TOTP direction unknown (missing amounts): {}",
+            report.approvals.totp_amount_unknown
+        ));
+    }
     lines.push(format!("automatic: {}", report.approvals.automatic));
 
     let mid_chain_suffix = if report.started_mid_chain {
@@ -638,10 +659,25 @@ pub fn format_verification_report(
             "OK: verified {} receipt(s) across {} profile chain(s){mid_chain_suffix}.",
             report.verified_count, report.profile_count
         ),
-        PacketVerifyExit::HardwareUnchecked => format!(
-            "INCOMPLETE: verified {} receipt(s) across {} profile chain(s), but {} hardware \
-             approval(s) were NOT checked (no approver key given; pass --approver-keys){mid_chain_suffix}.",
-            report.verified_count, report.profile_count, report.approvals.hardware_unchecked
+        PacketVerifyExit::HardwareUnchecked => {
+            let totp_note = if report.approvals.totp_amount_unknown > 0 {
+                format!(
+                    ", and {} TOTP approval(s) lacked amount numbers to verify decrease-only rule",
+                    report.approvals.totp_amount_unknown
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "INCOMPLETE: verified {} receipt(s) across {} profile chain(s), but {} hardware \
+                 approval(s) were NOT checked (no approver key given; pass --approver-keys){totp_note}{mid_chain_suffix}.",
+                report.verified_count, report.profile_count, report.approvals.hardware_unchecked
+            )
+        }
+        PacketVerifyExit::Unknown => format!(
+            "UNKNOWN: verified {} receipt(s) across {} profile chain(s), but {} TOTP approval(s) \
+             lacked amount numbers to confirm they were decreases{mid_chain_suffix}.",
+            report.verified_count, report.profile_count, report.approvals.totp_amount_unknown
         ),
         PacketVerifyExit::Failed => {
             format!("FAILED: spend-receipt packet verification failed{mid_chain_suffix}.")

@@ -15,9 +15,10 @@ use icy_guard::contracts::{
     Fido2AssertionRecord, Fido2AssertionVerifier, Fido2Error, Fido2Transport, PacketVerifyExit,
     PolicyEvalRecord, ReceiptError, ReceiptSignature, RequestRecord, SPEND_RECEIPT_ALGORITHM,
     SPEND_RECEIPT_CANONICALIZATION, SPEND_RECEIPT_SCHEMA_VERSION, SignedSpendReceipt,
-    SpendReceiptPayload, SpendReceiptRow, UpstreamResponseRecord, VerifiedFido2Assertion,
-    canonical_jcs_bytes, canonical_jcs_sha256, compute_approval_challenge_sha256,
-    compute_approval_signing_digest, sha256_32, sha256_hex,
+    SpendReceiptPayload, SpendReceiptRow, StageSeenValues, UpstreamResponseRecord,
+    VerifiedFido2Assertion, canonical_jcs_bytes, canonical_jcs_sha256,
+    compute_approval_challenge_sha256, compute_approval_signing_digest,
+    compute_stage_challenge_sha256, sha256_32, sha256_hex,
 };
 use icy_guard::packet::{
     PacketVerifyOptions, decode_p256_pubkey_sec1_hex, format_receipts_ndjson,
@@ -237,6 +238,7 @@ fn make_webauthn_approval(params: &HardwareApprovalParams<'_>) -> ApprovalRecord
             signature_b64url: URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes()),
         }),
         totp_window_unix: None,
+        seen_values: None,
     }
 }
 
@@ -268,6 +270,7 @@ fn make_ctap2_approval(params: &HardwareApprovalParams<'_>) -> ApprovalRecord {
             signature_b64url: URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes()),
         }),
         totp_window_unix: None,
+        seen_values: None,
     }
 }
 
@@ -831,8 +834,8 @@ fn counts_approvals_by_kind_and_enforces_exit_codes_0_1_and_2() {
     )
     .unwrap();
 
-    // 4. TOTP approval receipt.
-    let args4 = json!({"campaign_id": "camp-100", "new_budget_cents": 17000});
+    // 4. TOTP approval receipt (must be a decrease — Item E forbids TOTP for increases).
+    let args4 = json!({"campaign_id": "camp-100", "new_budget_cents": 6000});
     let approval4 = ApprovalRecord {
         stage_id: "stage-4".to_owned(),
         method: "totp".to_owned(),
@@ -845,19 +848,21 @@ fn counts_approvals_by_kind_and_enforces_exit_codes_0_1_and_2() {
         ),
         fido2: None,
         totp_window_unix: Some(1_798_333_440),
+        seen_values: None,
     };
-    let r4 = sign_receipt(
-        make_staged_payload(
-            "rec-4",
-            "prof-1",
-            Some(r3.signature.payload_sha256.clone()),
-            17000,
-            approval4,
-        ),
-        &sk,
-        &key_id,
-    )
-    .unwrap();
+    let mut payload4 = make_staged_payload(
+        "rec-4",
+        "prof-1",
+        Some(r3.signature.payload_sha256.clone()),
+        6000,
+        approval4,
+    );
+    payload4.preflight_context = json!({
+        "current_budget_cents": 10000,
+        "new_budget_cents": 6000,
+        "delta_bps": -4000
+    });
+    let r4 = sign_receipt(payload4, &sk, &key_id).unwrap();
 
     let packet = format_receipts_ndjson(&[r1.clone(), r2, r3, r4.clone()]).unwrap();
 
@@ -1218,7 +1223,12 @@ fn verifies_envelope_fields_args_hash_and_strict_base64url() {
     ));
 
     // Re-signed with mismatched approval.challenge_sha256 -> ApprovalChallengeMismatch.
-    let mut bad_challenge = make_auto_payload("rec-bad-chal", "prof-1", None, 12000);
+    let mut bad_challenge = make_auto_payload("rec-bad-chal", "prof-1", None, 6000);
+    bad_challenge.preflight_context = json!({
+        "current_budget_cents": 10000,
+        "new_budget_cents": 6000,
+        "delta_bps": -4000
+    });
     bad_challenge.policy_evaluation.tier = "stage".to_owned();
     bad_challenge.policy_evaluation.decision = "STAGE_APPROVED".to_owned();
     bad_challenge.approval = Some(ApprovalRecord {
@@ -1229,6 +1239,7 @@ fn verifies_envelope_fields_args_hash_and_strict_base64url() {
         challenge_sha256: sha256_hex(b"wrong-challenge"),
         fido2: None,
         totp_window_unix: Some(1_700_000_000),
+        seen_values: None,
     });
     let signed_bad_challenge = sign_receipt(bad_challenge, &sk, &key_id).unwrap();
     assert!(matches!(
@@ -1539,4 +1550,244 @@ fn rfc8785_published_test_vectors() {
     assert_eq!(signed_a.signature, signed_b.signature);
     verify_receipt(&signed_a, &vk).expect("order A verifies");
     verify_receipt(&signed_b, &vk).expect("order B verifies");
+}
+
+// ---------------------------------------------------------------------------
+// Item D & Item E: StageSeenValues challenge binding and TOTP decrease-only check
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verify_receipt_and_packet_reject_totp_increase_with_exit_1_and_missing_amounts_with_exit_2() {
+    let sk = gateway_key(0x90);
+    let vk = sk.verifying_key();
+    let key_id = spend_receipt_key_id(&vk);
+    let verifier = SoftwareFido2Verifier;
+    let bundle_sha = sha256_hex(b"policy-bundle-v1");
+
+    // 1. TOTP-approved budget increase -> TotpIncreaseForbidden (exit 1).
+    let inc_args = json!({"campaign_id": "camp-100", "new_budget_cents": 15000});
+    let inc_approval = ApprovalRecord {
+        stage_id: "stage-totp-inc".to_owned(),
+        method: "totp".to_owned(),
+        approver_id: "carol".to_owned(),
+        approved_at_utc: "2026-12-27T02:00:00Z".to_owned(),
+        challenge_sha256: compute_approval_challenge_sha256(
+            "stage-totp-inc",
+            &canonical_jcs_sha256(&inc_args).unwrap(),
+            &bundle_sha,
+        ),
+        fido2: None,
+        totp_window_unix: Some(1_798_333_440),
+        seen_values: None,
+    };
+    let mut inc_payload = make_staged_payload("rec-totp-inc", "prof-1", None, 15000, inc_approval);
+    inc_payload.preflight_context = json!({
+        "current_budget_cents": 10000,
+        "new_budget_cents": 15000,
+        "delta_bps": 5000
+    });
+    let r_inc = sign_receipt(inc_payload, &sk, &key_id).unwrap();
+    assert!(matches!(
+        verify_receipt(&r_inc, &vk),
+        Err(ReceiptError::TotpIncreaseForbidden { .. })
+    ));
+    let err = verify_packet_str(
+        &format_receipts_ndjson(&[r_inc]).unwrap(),
+        &vk,
+        &verifier,
+        &PacketVerifyOptions::default(),
+    )
+    .expect_err("TOTP-approved budget increase must fail verification (exit 1)");
+    assert!(matches!(err, ReceiptError::TotpIncreaseForbidden { .. }));
+
+    // 2. TOTP-approved bid increase -> TotpIncreaseForbidden (exit 1).
+    let bid_args = json!({"target_id": "tgt-1", "new_bid_cents": 150});
+    let bid_seen = StageSeenValues {
+        current_amount_cents: 100,
+        highest_bid_cents: Some(300),
+        rule_budget_cents: None,
+    };
+    let bid_approval = ApprovalRecord {
+        stage_id: "stage-totp-bid-inc".to_owned(),
+        method: "totp".to_owned(),
+        approver_id: "carol".to_owned(),
+        approved_at_utc: "2026-12-27T02:01:00Z".to_owned(),
+        challenge_sha256: compute_stage_challenge_sha256(
+            "stage-totp-bid-inc",
+            &canonical_jcs_sha256(&bid_args).unwrap(),
+            &bundle_sha,
+            &bid_seen,
+        ),
+        fido2: None,
+        totp_window_unix: Some(1_798_333_470),
+        seen_values: Some(bid_seen),
+    };
+    let mut bid_payload =
+        make_staged_payload("rec-totp-bid-inc", "prof-1", None, 150, bid_approval);
+    bid_payload.request.tool_name = "campaign_management-update_target_bid".to_owned();
+    bid_payload.request.args = bid_args.clone();
+    bid_payload.request.canonical_args_sha256 = canonical_jcs_sha256(&bid_args).unwrap();
+    bid_payload.preflight_context = json!({
+        "current_bid_cents": 100,
+        "new_bid_cents": 150,
+        "highest_possible_bid_cents": 300,
+        "delta_bps": 5000
+    });
+    let r_bid_inc = sign_receipt(bid_payload, &sk, &key_id).unwrap();
+    assert!(matches!(
+        verify_receipt(&r_bid_inc, &vk),
+        Err(ReceiptError::TotpIncreaseForbidden { .. })
+    ));
+
+    // 3. TOTP-approved receipt missing preflight amounts -> PacketVerifyExit::Unknown (exit 2).
+    let unknown_args = json!({"campaign_id": "camp-100", "new_budget_cents": 6000});
+    let unknown_approval = ApprovalRecord {
+        stage_id: "stage-totp-unk".to_owned(),
+        method: "totp".to_owned(),
+        approver_id: "carol".to_owned(),
+        approved_at_utc: "2026-12-27T02:02:00Z".to_owned(),
+        challenge_sha256: compute_approval_challenge_sha256(
+            "stage-totp-unk",
+            &canonical_jcs_sha256(&unknown_args).unwrap(),
+            &bundle_sha,
+        ),
+        fido2: None,
+        totp_window_unix: Some(1_798_333_500),
+        seen_values: None,
+    };
+    let mut unknown_payload =
+        make_staged_payload("rec-totp-unk", "prof-1", None, 6000, unknown_approval);
+    unknown_payload.preflight_context = json!({});
+    let r_unk = sign_receipt(unknown_payload, &sk, &key_id).unwrap();
+    verify_receipt(&r_unk, &vk).expect("signature itself verifies");
+    let unk_report = verify_packet_str(
+        &format_receipts_ndjson(&[r_unk]).unwrap(),
+        &vk,
+        &verifier,
+        &PacketVerifyOptions::default(),
+    )
+    .expect("missing amounts produces Unknown report (exit 2)");
+    assert_eq!(unk_report.exit, PacketVerifyExit::Unknown);
+    assert_eq!(unk_report.exit.exit_code(), 2);
+    assert_eq!(unk_report.approvals.totp, 1);
+    assert_eq!(unk_report.approvals.totp_amount_unknown, 1);
+    let unk_text = format_verification_report(&unk_report, false);
+    assert!(
+        unk_text.contains("UNKNOWN:"),
+        "expected UNKNOWN report line, got:\n{unk_text}"
+    );
+}
+
+#[test]
+fn stage_seen_values_bound_to_hardware_challenge_and_preflight_context() {
+    let sk = gateway_key(0x95);
+    let vk = sk.verifying_key();
+    let key_id = spend_receipt_key_id(&vk);
+    let verifier = SoftwareFido2Verifier;
+    let bundle_sha = sha256_hex(b"policy-bundle-v1");
+
+    let (p256_sk, p256_pk_hex) = p256_key(0x96);
+    let cred_id = URL_SAFE_NO_PAD.encode(b"yubikey-seen");
+
+    let args = json!({"target_id": "tgt-1", "new_bid_cents": 100});
+    let args_sha = canonical_jcs_sha256(&args).unwrap();
+    let seen = StageSeenValues {
+        current_amount_cents: 80,
+        highest_bid_cents: Some(2000),
+        rule_budget_cents: None,
+    };
+    let challenge_hex =
+        compute_stage_challenge_sha256("stage-seen-1", &args_sha, &bundle_sha, &seen);
+    let challenge_32: [u8; 32] = hex::decode(&challenge_hex).unwrap().try_into().unwrap();
+    let nonce = [0x44u8; 32];
+    let expected_digest = compute_approval_signing_digest(&challenge_32, &nonce);
+
+    let auth_data = make_auth_data(FIDO2_RP_ID, 0x01 | 0x04, 1);
+    let mut msg = auth_data.clone();
+    msg.extend_from_slice(&expected_digest);
+    let sig: P256Signature = p256_sk.sign(&msg);
+
+    let approval = ApprovalRecord {
+        stage_id: "stage-seen-1".to_owned(),
+        method: "ctap2".to_owned(),
+        approver_id: "alice".to_owned(),
+        approved_at_utc: "2026-12-27T02:10:00Z".to_owned(),
+        challenge_sha256: challenge_hex,
+        fido2: Some(Fido2AssertionRecord {
+            credential_id_b64url: cred_id.clone(),
+            authenticator_data_b64url: URL_SAFE_NO_PAD.encode(&auth_data),
+            nonce_b64url: URL_SAFE_NO_PAD.encode(nonce),
+            client_data_json_b64url: None,
+            signature_b64url: URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes()),
+        }),
+        totp_window_unix: None,
+        seen_values: Some(seen),
+    };
+
+    let mut payload = make_staged_payload("rec-seen-1", "prof-1", None, 100, approval);
+    payload.request.tool_name = "campaign_management-update_target_bid".to_owned();
+    payload.request.args = args.clone();
+    payload.request.canonical_args_sha256 = args_sha;
+    payload.preflight_context = json!({
+        "current_bid_cents": 80,
+        "new_bid_cents": 100,
+        "highest_possible_bid_cents": 2000,
+        "delta_bps": 2500
+    });
+
+    let signed = sign_receipt(payload.clone(), &sk, &key_id).unwrap();
+    let mut approver_keys = BTreeMap::new();
+    approver_keys.insert(cred_id.clone(), p256_pk_hex.clone());
+    let report = verify_packet_str(
+        &format_receipts_ndjson(&[signed]).unwrap(),
+        &vk,
+        &verifier,
+        &PacketVerifyOptions {
+            approver_keys: approver_keys.clone(),
+            ..PacketVerifyOptions::default()
+        },
+    )
+    .expect("receipt with StageSeenValues bound into challenge must verify");
+    assert_eq!(report.exit, PacketVerifyExit::Verified);
+
+    // Tampering preflight_context.highest_possible_bid_cents (even with gateway re-signing) fails!
+    let mut tampered = payload.clone();
+    tampered.preflight_context["highest_possible_bid_cents"] = json!(100);
+    let signed_tampered = sign_receipt(tampered, &sk, &key_id).unwrap();
+    assert!(matches!(
+        verify_receipt(&signed_tampered, &vk),
+        Err(ReceiptError::ApprovalChallengeMismatch)
+    ));
+
+    // Tampering seen_values AND recomputing challenge_sha256 without hardware key fails offline FIDO2 check!
+    let mut forged = payload;
+    let fake_seen = StageSeenValues {
+        current_amount_cents: 80,
+        highest_bid_cents: Some(100),
+        rule_budget_cents: None,
+    };
+    forged.preflight_context["highest_possible_bid_cents"] = json!(100);
+    let forged_app = forged.approval.as_mut().unwrap();
+    forged_app.challenge_sha256 = compute_stage_challenge_sha256(
+        "stage-seen-1",
+        &forged.request.canonical_args_sha256,
+        &bundle_sha,
+        &fake_seen,
+    );
+    forged_app.seen_values = Some(fake_seen);
+    let signed_forged = sign_receipt(forged, &sk, &key_id).unwrap();
+    let err = verify_packet_str(
+        &format_receipts_ndjson(&[signed_forged]).unwrap(),
+        &vk,
+        &verifier,
+        &PacketVerifyOptions {
+            approver_keys,
+            ..PacketVerifyOptions::default()
+        },
+    )
+    .expect_err("hardware signature must reject gateway-forged seen_values");
+    assert!(matches!(
+        err,
+        ReceiptError::Fido2(Fido2Error::AssertionVerifyFailed)
+    ));
 }
