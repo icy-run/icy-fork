@@ -3535,12 +3535,14 @@ async fn e2e_item_c_and_g_outside_watch_slack_alerts_and_github_spend_copy_verif
             .unwrap(),
     )
     .unwrap();
-    for forbidden in [PROFILE_ID, "acme", "camp-1", "300", "275"] {
-        assert!(
-            !body_text.contains(forbidden),
-            "outside copy leaked '{forbidden}': {body_text}"
-        );
-    }
+    // It is exactly "Copied <time>": searching for short amounts instead would trip over the time's digits.
+    let copied_at = body_text
+        .strip_prefix("Copied ")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .expect("outside copy holds only `Copied <time>`");
+    let parsed_at = chrono::DateTime::parse_from_rfc3339(copied_at)
+        .expect("outside copy holds nothing but an RFC 3339 time");
+    assert_eq!(parsed_at.to_rfc3339(), copied_at);
 
     // Export both receipts as NDJSON and test `--check-copy` on full vs cut-off packet.
     let rows = gateway
