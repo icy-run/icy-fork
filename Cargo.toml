@@ -90,7 +90,7 @@ model2vec-rs = { version = "=0.6.1", default-features = false, features = ["loca
 # Enable tokenizers' regex/esaxx backends directly (instead of via model2vec-rs's
 # "fancy-regex" feature) so the unused progress-bar feature — and with it the
 # unmaintained `indicatif` 0.17 / `number_prefix` chain — stays out of the build.
-tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex", "esaxx_fast"] }
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex", "esaxx_fast"] }
 landlock = "0.4.8"
 libc = "0.2.191"
 p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
