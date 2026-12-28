@@ -25,7 +25,7 @@ Single static binary. No server to host, nothing exposed to the internet. MIT OR
 
 **Non-goals (say these plainly in the README)**
 - **icy is not a sandbox.** It governs MCP tool calls that go *through it*. An agent's built-in
-  tools (for example Claude Code's own shell tool) are separate; v0.4 ships a hook (`icy ask`)
+  tools (for example Claude Code's own shell tool) are separate; v0.4 ships a hook (`icy hook`)
   for those, but icy cannot stop an agent that never calls it.
 - Real dollar tracking of model spend. MCP calls don't report cost. Allowances count calls plus
   costs you declare per tool. Model-API spend would be a separate proxy project.
@@ -37,7 +37,7 @@ Single static binary. No server to host, nothing exposed to the internet. MIT OR
 ## 2. Architecture
 
 ```
-agent ──Bearer agent-key──▶ http://127.0.0.1:PORT/mcp ──▶ [ icy daemon ]
+agent ──Bearer agent-key──▶ http://127.0.0.1:PORT/mcp ──▶ [ icy up ]
                                                             │ 1. check Host header + agent key
                                                             │ 2. frozen? ──yes──▶ error
                                                             │ 3. policy: allow / ask / deny
@@ -49,7 +49,7 @@ agent ──Bearer agent-key──▶ http://127.0.0.1:PORT/mcp ──▶ [ icy 
                                                     SQLite file (~/.icy/icy.db)
 
 phone ◀── chat message (buttons) ◀── adapter (outbound connection only) ──▶ decisions back to daemon
-you   ──▶ `icy freeze`, `icy status`, `icy log`   (CLI talks to the daemon on loopback + admin token)
+you   ──▶ `icy freeze`, `icy unfreeze`, `icy log local`   (CLI talks to the gateway on loopback + admin token)
 ```
 
 **One daemon.** Adapters, the freeze flag, approvals and counters live in one process, so exactly one
@@ -68,58 +68,153 @@ agents that only speak stdio, can follow.)
 
 | Command | Purpose |
 |---|---|
-| `icy init` | Create `~/.icy/` with a config template and an admin token |
-| `icy daemon` | Run the gateway (foreground; service files for systemd/launchd/Windows later) |
-| `icy agent add <name>` | Create an agent; prints its key **once** |
-| `icy agent revoke <name>` | Permanently remove an agent's key |
-| `icy freeze [agent \| --all]` / `icy thaw ...` | Kill switch |
-| `icy status` | Agents, frozen state, usage, pending approvals |
-| `icy log [-n 50] [--agent X]` | Recent calls and decisions |
-| `icy ask --agent X --summary "..."` | Blocking approval request for hooks; exit 0 = approved, 2 = denied/timeout |
+| `icy init --agent <name>` | Write a starter `icy.toml` in the current folder (`--path`, default `icy.toml`) and print the agent's key **once**. The file stores only `token_sha256`. It does not create `~/.icy/`; `icy up` creates the admin password in the key directory (`~/.icy/admin.token`) on first start. |
+| `icy up` | Check the rules and start the gateway on `127.0.0.1:8737` (foreground; `--config icy.toml`, `--db icy.db`). |
+| `icy freeze [--scope global\|device\|agent\|session] [--target <id>] [--hard]` / `icy unfreeze ...` | Kill switch. The default scope is `global` (every agent); `--scope agent --target <name>` targets one agent; `--hard` also ends local tool servers. `unfreeze` has no `--hard`. There is no positional form, `--all` or `thaw`. |
+| `icy log local [--limit <n>] [--json]` | Recent calls and decisions from the local database (default 20). There is no `-n` or `--agent` flag. |
+| `icy hook` | Stdin hook shim for Claude Code, Cursor or Hermes calling `/v1/check` (`--gateway-url`, `--token` or `ICY_AGENT_TOKEN`, `--agent-id`, `--session-id`). Exits 0 on allow/approved and 2 on deny, timeout, or if icy is not running. |
+| `icy doctor [--config icy.toml]` | Check setup without changing files. It prints `[PASS]`, `[WARN]`, `[FAIL]` and `[SKIP]` lines, but currently **exits 0 even when a check reports `[FAIL]`** — read its output rather than relying on the exit code. |
+
+`icy --help` lists the rest, including `icy audit verify`, `icy pin refresh`, `icy service install`, `icy selftest`, `icy replay`, `icy staged clear`, `icy incident export` and `icy ads`.
 
 Tool names are namespaced `upstream__tool` so two upstreams can't collide.
 
 ---
 
-## 4. Config (`~/.icy/icy.toml`)
+## 4. Config (`icy.toml`)
+
+`icy init --agent claude-code` writes a starter `icy.toml` in the current folder and prints the
+agent's bearer key once. The key is stored only as a `token_sha256` hash in `[agents.claude-code]`, so
+save the printed key now. `icy up` reads `icy.toml` in the current folder by default (`--config PATH`
+chooses another file). `~/.icy/` holds the admin password and receipts created by `icy up`, not the
+config. Put `cvc5` on `PATH` before running `icy up` or `icy doctor` so the rule proof can run.
+
+This is the starter template `icy init` writes (`icy init` also appends an active
+`[agents.<name>]` section with the new key's `token_sha256`):
 
 ```toml
+version = 1
+
+[gateway]
 listen = "127.0.0.1:8737"
-timezone = "America/Chicago"        # allowance periods roll over at local midnight
+default_verdict = "ask"
+approval_timeout_secs = 120
+fatigue_cap_15m = 10
+# on_no_approver = "deny" # "deny" (fail-closed default), "stage" (hold in outbox), or "wait" (queue while relay reconnects)
 
-[upstreams.github]
-url = "https://example-mcp.invalid/mcp"      # remote HTTP server
-token_env = "ICY_UPSTREAM_GITHUB_TOKEN"       # secret read from the environment, never the file
+[cloud]
+relay_url = "wss://app.icy.run/v1/relay"
+enabled = false
 
-[upstreams.files]
-command = "npx"                                # local stdio server, spawned by icy
-args = ["-y", "@example/mcp-server-files", "/Users/me/projects"]
-env_allow = ["PATH"]                           # only these env vars are passed to the child
+# Approve from Telegram with your own bot (made with @BotFather):
+# [telegram]
+# token_env = "ICY_TELEGRAM_TOKEN"   # the variable's name, never the token
+# chat_id = 123456789                # your user ID, or a group's (negative) ID
+# approver_ids = [123456789]         # only these users can answer
 
-[costs]
-"email__send" = 0.01
+# Approve from Discord with your own bot, in a private channel:
+# [discord]
+# token_env = "ICY_DISCORD_TOKEN"         # the variable's name, never the token
+# channel_id = "123456789012345678"
+# approver_ids = ["123456789012345678"]   # only these users can answer
 
-[agents.claude-code]
-allowance = { calls_per_day = 200, cost_per_day = 5.0 }
-[agents.claude-code.tools]
-"github__list_issues" = "allow"
-"github__create_issue" = "allow"
-"email__send" = "ask"
-"files__delete" = "deny"
-"*" = "ask"
+# Approve from Slack with your own app (Socket Mode on, bot scope chat:write):
+# [slack]
+# bot_token_env = "ICY_SLACK_BOT_TOKEN"   # the variables' names, never the tokens
+# app_token_env = "ICY_SLACK_APP_TOKEN"
+# channel_id = "C0123456789"              # invite the app to this channel
+# approver_ids = ["U0123456789"]          # only these users can answer
 
-[approvals]
-adapters = ["discord"]
-timeout_seconds = 120
+[spend_caps]
+currency = "USD"
+per_session_max = "100.00"
+per_agent_daily_max = "250.00"
+new_payee_requires_ask = true
 
-[adapters.discord]
-token_env = "ICY_DISCORD_TOKEN"
-channel_id = "000000000000000000"
-approver_ids = ["000000000000000000"]
+# Example MCP upstreams (uncomment and configure before enabling):
+# [upstreams.files]
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+# allowed_roots = ["/workspace"]
+#
+# [upstreams.gmail]
+# transport = "http"
+# url = "http://127.0.0.1:9101/mcp"
+#
+# icy treats what a tool server returns as untrusted. If only your own systems write it, add:
+# answers = "trusted"
+# List the tools that return private content:
+# private_tools = ["read_email"]
+# List the tools that ask once the agent has read outside text, even if a rule allows them:
+# ask_after_outside_text = ["send"]
+# [upstreams.gmail.declared_text_fields]   # optional free text not listed here asks first
+# "send.body" = ["message"]
+
+# Action Budgets & Loop Brakes, on by default. Going over one asks first.
+# [loop_brake]
+# max_calls_per_tool = 30        # one tool, one session, per window_secs
+# max_calls_per_agent = 120      # all tools and sessions of one agent, per window_secs
+# window_secs = 60
+# max_refused_per_agent = 20     # refused calls per refused_window_secs before every call asks
+# freeze_after_refused = 100     # refused calls per refused_window_secs that freeze the agent
+# refused_window_secs = 600
+# max_response_bytes = 8388608   # one result; larger ones are withheld
+# max_export_bytes = 33554432    # results per agent, per export_window_secs
+# max_export_rows = 50000
+# export_window_secs = 600
+
+# Off by default. "shadow" scores calls and logs the result; "enforce" can also raise a verdict.
+# Laya scores every call on this computer. Unclear calls also go to a second judge at base_url:
+# their arguments, tool descriptions and recent third-party tool output, with detected secrets
+# replaced first (needs [sealed_handles] enabled = true).
+# [decider]
+# mode = "shadow"
+# laya_url = "http://127.0.0.1:8000"
+# laya_model = "<name laya-serve knows it by>"
+# base_url = "https://<second judge's provider>"
+# api_key_file = "/absolute/path/to/key"
+
+# Agents that pass work to each other: give them the same team, so what one of them reads counts
+# for all of them.
+# [agents.reader]
+# token_sha256 = "<from icy init>"
+# team = "inbox"
+# [agents.sender]
+# token_sha256 = "<from icy init>"
+# team = "inbox"
+
+[[rules]]
+agent = "*"
+tools = ["files__read_file", "files__list_directory"]
+verdict = "allow"
+
+[[rules]]
+agent = "inbox-agent"
+tools = ["gmail__send"]
+verdict = "ask"
+
+[[rules]]
+agent = "*"
+tools = ["shell__exec", "files__delete_file"]
+verdict = "deny"
 ```
 
-- Most specific rule wins; `*` is the fallback. **Default if unlisted is `ask`.**
-- Secrets come from environment variables (OS keychain support later). The config file holds no secrets.
+- `version = 1` is required. The loader refuses older formats, including a pre-0.1
+  `~/.icy/icy.toml` with top-level `listen`/`timezone`, `[costs]`, `[approvals]`,
+  `[adapters.discord]`, per-agent `allowance` or `[agents.<name>.tools]`, or an upstream
+  `token_env`. If the loader says "this icy.toml is for an icy from before 0.1.0", run
+  `icy init --agent <name>` in another folder and write your rules there.
+- Rules are `[[rules]]` entries with `agent` (`*` for every agent), `tools` (namespaced
+  `upstream__tool`) and `verdict` (`allow`, `ask` or `deny`). Anything no rule settles uses
+  `[gateway] default_verdict`, which starts as `ask`.
+- Approval adapters are top-level `[telegram]`, `[discord]` or `[slack]` (uncomment in the
+  starter); the wait is `[gateway] approval_timeout_secs`. Upstreams require
+  `transport = "stdio"` with `command`/`args`, or `transport = "http"` with `url`; upstreams do
+  not take `token_env`.
+- Spend caps live under `[spend_caps]`; action budgets live under `[loop_brake]`.
+- Secrets come from environment variables named by `*_env` fields (OS keychain support later).
+  The config file holds no secrets.
 - Agent keys are 256 random bits, stored as SHA-256 hashes, shown once.
 
 ---
