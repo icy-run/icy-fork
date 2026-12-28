@@ -1,8 +1,12 @@
-# A complete starter example for icy 0.2.1. Copy to icy.toml in your project folder and adjust.
-# Better: run `icy init --agent claude-code` in that folder. It writes this starter and adds an
-# active [agents.claude-code] section with the SHA-256 hash of a freshly generated bearer key
-# (printed once). The all-zero hash at the bottom is only a placeholder so this file loads as-is:
-# replace it with the hash from `icy init` before connecting an agent. Run `icy up` with cvc5 on PATH.
+# A complete starter example for icy 0.2.1 (schema version = 1). Adjust paths and commands.
+#
+# Copy to ./icy.toml (run `icy init` first if you want an agent key), or run
+# `icy up --config ~/.icy/icy.toml`.
+# Better: run `icy init --agent claude-code` in your project folder. It writes this starter and
+# adds an active [agents.claude-code] section with the SHA-256 hash of a freshly generated bearer
+# key (printed once). The all-zero hash at the bottom is only a placeholder so this file loads
+# as-is: replace it with the hash from `icy init` before connecting an agent.
+# Run `icy up` with cvc5 on PATH (see the README Quickstart).
 
 version = 1
 
@@ -44,13 +48,30 @@ new_payee_requires_ask = true
 
 # Example MCP upstreams (uncomment and configure before enabling).
 # Upstreams require transport = "stdio" or transport = "http"; there is no upstream token_env.
+#
+# Linux/macOS: install the server globally first:
+#   sudo npm install -g @modelcontextprotocol/server-filesystem
+# The sandbox has no network, so `npx` cannot download anything in there.
 # [upstreams.files]
 # transport = "stdio"
-# command = "npx"
-# args = ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
-# allowed_roots = ["/workspace"]
+# command = "mcp-server-filesystem"
+# args = ["/home/you/project"]
+# allowed_roots = ["/home/you/project"]
+# env_allow = []
 #
-# [upstreams.gmail]
+# Windows: set command to node.exe and pass the server's script in args, because icy refuses
+# .cmd launchers such as npx.cmd:
+# [upstreams.files]
+# transport = "stdio"
+# command = "node.exe"
+# args = ["C:/Users/me/AppData/Roaming/npm/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js", "C:/Users/me/projects"]
+# allowed_roots = ["C:/Users/me/projects"]
+# env_allow = []
+#
+# A remote HTTP MCP server. This schema has no per-upstream token or header field (no token_env),
+# so use a URL that needs no secret. For an authenticated service, run a local stdio server with
+# `env_allow = ["EXAMPLE_API_KEY"]` or a loopback HTTP bridge.
+# [upstreams.notes]
 # transport = "http"
 # url = "http://127.0.0.1:9101/mcp"
 #
@@ -60,8 +81,14 @@ new_payee_requires_ask = true
 # private_tools = ["read_email"]
 # List the tools that ask once the agent has read outside text, even if a rule allows them:
 # ask_after_outside_text = ["send"]
-# [upstreams.gmail.declared_text_fields]   # optional free text not listed here asks first
+# List exact tools whose output you trust not to carry outside text:
+# trusted_output_tools = ["fixed_receipt"]
+# List tools that always count as egress or as changing something:
+# egress_tools = ["fetch"]
+# mutating_tools = ["write_file"]
+# [upstreams.files.declared_text_fields]   # optional free text not listed here asks first
 # "send.body" = ["message"]
+# See the README section "Trusted tool servers" for details.
 
 # Action Budgets & Loop Brakes, on by default. Going over one asks first.
 # [loop_brake]
@@ -111,6 +138,18 @@ agent = "*"
 tools = ["shell__exec", "files__delete_file"]
 verdict = "deny"
 
+# Static [[rules]] entries take agent, tools, verdict, and optional name/dry_run. Tool patterns
+# are exact `<upstream>__<tool>` names, `<upstream>__*`, or `*`. There is no per-argument
+# condition syntax in [[rules]]; path/URL/shell target checks are built into icy. The gateway
+# takes the agent name from the bearer token (ICY_AGENT_TOKEN), not from the hook payload.
+
 [agents.claude-code]
 token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 trusted_harness = false
+
+# Copy the newest signed receipt's number and hash to a private GitHub repository, so a cut or
+# rewritten log shows in `icy audit verify`. See docs/receipts.md.
+# [receipts]
+# github_repo = "your-name/icy-receipts"
+# token_env = "ICY_RECEIPTS_TOKEN"   # the variable's name, never the token
+# interval_secs = 300
