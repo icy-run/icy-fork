@@ -632,7 +632,7 @@ fn has_valid_email_left_boundary(
 /// Deterministic right-boundary check matching `(?![A-Za-z0-9\p{L}]|[.-][A-Za-z0-9\p{L}])`:
 /// allows sentence-final `.`, `...`, `--`, `…`, `”`, `—`, whitespace, punctuation, and EOF while
 /// refusing superdomain extensions like `.org`, `-evil`, trailing alphanumeric characters, and
-/// non-ASCII alphabetic letters (e.g. `alice@example.comé`).
+/// non-ASCII alphabetic letters (e.g. `alice@example.com` immediately followed by `é`).
 fn has_valid_email_right_boundary(text: &str, end: usize) -> bool {
     let bytes = text.as_bytes();
     let Some(&next) = bytes.get(end) else {

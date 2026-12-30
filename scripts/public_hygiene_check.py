@@ -110,7 +110,7 @@ SVG_JS_PATH_RE = re.compile(r'(?:d[:=]\s*|=\s*)["\']M[0-9\s.,A-Za-z-]+["\']')
 IPV4_RE = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9.])")
 URL_USERINFO_RE = re.compile(r'[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"\'<>]*@[^\s"\'<>]*')
 EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+'-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?![A-Za-z0-9._%+-])"
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+(?:'[A-Za-z0-9._%+-]+)*)@((?:(?:[^\W_]|-)+\.)+[^\W\d_]{2,})(?!(?:[^\W_]|-)|\.(?:[^\W_]))"
 )
 
 ALLOWED_IPV4_NETWORKS = (
@@ -228,19 +228,144 @@ def iter_target_files(root: Path) -> Iterable[Path]:
             yield fpath
 
 
+_RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\(test\)\]")
+_RUST_CHAR_ESC_RE = re.compile(r"^'\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)'")
+
+
 def is_cfg_test_line_map(lines: Sequence[str], is_rust: bool) -> list[bool]:
-    """Marks lines inside inline `#[cfg(test)]` modules at the bottom of Rust files."""
+    """Marks lines inside inline `#[cfg(test)]` items/modules in Rust source files.
+
+    Tracks Rust comments, normal/raw string literals, char literals, and brace depth so
+    mid-file `#[cfg(test)]` helpers do not mask subsequent production code, while inline
+    `#[cfg(test)] mod tests { ... }` blocks (including raw strings containing braces) are
+    accurately scoped.
+    """
     if not is_rust:
         return [False] * len(lines)
+
     in_test = [False] * len(lines)
-    cfg_idx = None
+    pending_cfg_test = False
+    test_brace_depth = 0
+    pending_bracket_depth = 0
+    pending_paren_depth = 0
+    in_string = False
+    raw_hashes: int | None = None
+    block_comment_depth = 0
+
     for idx, line in enumerate(lines):
-        if re.match(r"^\s*#\[cfg\(test\)\]", line):
-            cfg_idx = idx
-            break
-    if cfg_idx is not None:
-        for idx in range(cfg_idx, len(lines)):
+        if (
+            not in_string
+            and raw_hashes is None
+            and block_comment_depth == 0
+            and test_brace_depth == 0
+            and not pending_cfg_test
+            and _RUST_CFG_TEST_RE.match(line)
+        ):
+            pending_cfg_test = True
+            pending_bracket_depth = 0
+            pending_paren_depth = 0
+
+        if pending_cfg_test or test_brace_depth > 0:
             in_test[idx] = True
+
+        i = 0
+        n = len(line)
+        while i < n:
+            if block_comment_depth > 0:
+                if line.startswith("/*", i):
+                    block_comment_depth += 1
+                    i += 2
+                elif line.startswith("*/", i):
+                    block_comment_depth -= 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+
+            if raw_hashes is not None:
+                if line[i] == '"' and line[i + 1 : i + 1 + raw_hashes] == "#" * raw_hashes:
+                    i += 1 + raw_hashes
+                    raw_hashes = None
+                else:
+                    i += 1
+                continue
+
+            if in_string:
+                if line[i] == "\\":
+                    i += 2
+                elif line[i] == '"':
+                    in_string = False
+                    i += 1
+                else:
+                    i += 1
+                continue
+
+            # Outside strings and block comments
+            if line.startswith("//", i):
+                break
+            if line.startswith("/*", i):
+                block_comment_depth += 1
+                i += 2
+                continue
+
+            ch = line[i]
+            # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+            if ch == "r":
+                prev_ok = (
+                    i == 0
+                    or not (line[i - 1].isalnum() or line[i - 1] == "_")
+                    or (
+                        line[i - 1] in ("b", "c")
+                        and (i == 1 or not (line[i - 2].isalnum() or line[i - 2] == "_"))
+                    )
+                )
+                if prev_ok:
+                    j = i + 1
+                    while j < n and line[j] == "#":
+                        j += 1
+                    if j < n and line[j] == '"':
+                        raw_hashes = j - (i + 1)
+                        i = j + 1
+                        continue
+
+            if ch == '"':
+                in_string = True
+                i += 1
+                continue
+
+            # Char literal (distinguished from Rust lifetimes like 'a / 'static)
+            if ch == "'":
+                m_esc = _RUST_CHAR_ESC_RE.match(line[i:])
+                if m_esc:
+                    i += m_esc.end()
+                    continue
+                if i + 2 < n and line[i + 2] == "'" and line[i + 1] != "'":
+                    i += 3
+                    continue
+                i += 1
+                continue
+
+            if pending_cfg_test or test_brace_depth > 0:
+                if ch == "{":
+                    test_brace_depth += 1
+                    pending_cfg_test = False
+                elif ch == "}":
+                    if test_brace_depth > 0:
+                        test_brace_depth -= 1
+                elif pending_cfg_test:
+                    if ch == "[":
+                        pending_bracket_depth += 1
+                    elif ch == "]" and pending_bracket_depth > 0:
+                        pending_bracket_depth -= 1
+                    elif ch == "(":
+                        pending_paren_depth += 1
+                    elif ch == ")" and pending_paren_depth > 0:
+                        pending_paren_depth -= 1
+                    elif ch == ";" and pending_bracket_depth == 0 and pending_paren_depth == 0:
+                        pending_cfg_test = False
+
+            i += 1
+
     return in_test
 
 
