@@ -1566,7 +1566,7 @@ async fn hardening_v1_agent_tokens_staged_actions_and_approval_grants_roundtrip(
     let hash_a = [0x11u8; 32];
     let hash_b = [0x22u8; 32];
     store
-        .upsert_agent_token("icy-harness", hash_a, true, now)
+        .upsert_agent_token("trusted-runner", hash_a, true, now)
         .await
         .expect("upsert harness token");
     store
@@ -1580,7 +1580,7 @@ async fn hardening_v1_agent_tokens_staged_actions_and_approval_grants_roundtrip(
             .await
             .expect("lookup harness"),
         Some(AgentIdentity {
-            agent_id: "icy-harness".to_owned(),
+            agent_id: "trusted-runner".to_owned(),
             trusted_harness: true,
         })
     );

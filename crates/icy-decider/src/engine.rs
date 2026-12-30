@@ -71,7 +71,7 @@ pub struct DeciderInput {
     pub taint_state: TaintState,
     /// Deterministic Ring-0 canonicalizer verdict (never downgraded).
     pub ring0_verdict: Verdict,
-    /// Deterministic Cedar/Dogwood PDP verdict (never downgraded).
+    /// Deterministic Cedar/temporal PDP verdict (never downgraded).
     pub pdp_verdict: Verdict,
     /// Optional explicit resource list; `Some(vec![])` fails closed immediately.
     pub resources: Option<Vec<String>>,

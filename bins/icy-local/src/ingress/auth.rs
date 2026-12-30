@@ -804,7 +804,7 @@ mod tests {
             .expect("insert untrusted");
         store
             .upsert_agent_token(
-                "icy-harness",
+                "trusted-runner",
                 sha256_token_bytes(harness_tok),
                 true,
                 chrono::Utc::now(),
@@ -851,7 +851,7 @@ mod tests {
         assert_eq!(
             harness_id.identity(),
             AgentIdentity {
-                agent_id: "icy-harness".to_owned(),
+                agent_id: "trusted-runner".to_owned(),
                 trusted_harness: true,
             }
         );

@@ -2,11 +2,11 @@
 
 //! Deterministic Policy Decision Point (PDP) for `icy`.
 //!
-//! Evaluates Dogwood-lowered SQLite temporal predicates, resolves and persists the 2-axis taint
+//! Evaluates compiled SQLite temporal predicates, resolves and persists the 2-axis taint
 //! lattice (`TrustLevel × SensitivityLevel`) across sessions/files/memory, evaluates exact
 //! `Decimal` sliding-window spend quotas, enforces the Rule-of-Two hard gate, and executes
 //! `cedar-policy` v4.16.0 authorization (default-deny, forbid overrides permit) with ZERO
-//! runtime Dogwood interpretation and ZERO hot-path SMT calls.
+//! runtime temporal-rule interpretation and ZERO hot-path SMT calls.
 
 pub mod engine;
 pub mod error;

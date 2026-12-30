@@ -144,7 +144,7 @@ fn security_md_documents_cloud_diff_scope_redact_fields_and_same_uid_threat_mode
         "~/.icy/",
         "Landlock",
         "Seatbelt",
-        "boxd.sh",
+        "isolated microVM",
         "SLSA Build Level 2",
         "icy doctor",
     ] {

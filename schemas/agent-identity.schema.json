@@ -8,7 +8,7 @@
       "type": "string"
     },
     "trusted_harness": {
-      "description": "Only trusted harnesses (`icy-harness`, verified runners) may rotate `X-Icy-Task`.",
+      "description": "Only trusted harnesses (verified agent runners) may rotate `X-Icy-Task`.",
       "type": "boolean"
     }
   },

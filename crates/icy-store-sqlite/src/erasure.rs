@@ -478,7 +478,7 @@ fn next_char_is_alphabetic(text: &str, end: usize) -> bool {
 }
 
 /// True when `'` or `` ` `` at `quote_idx` opens a delimited quote rather than an embedded
-/// local-part character such as `o'brien@x.com`.
+/// local-part character such as `o'brien@example.com`.
 fn is_opening_quote_delim(
     text: &str,
     quote_idx: usize,
@@ -870,7 +870,7 @@ fn find_email_matches(input: &str, json_escape_mode: bool) -> Vec<EmailMatch> {
 }
 
 /// Masks a single email address into a deterministic, non-reversible form (`a***@example.test`,
-/// `o'brien@x.com` -> `o***@x.com`, or `***@example.test` for 1-character local parts).
+/// `o'brien@example.com` -> `o***@example.com`, or `***@example.test` for 1-character local parts).
 #[must_use]
 pub fn mask_email_address(email: &str) -> String {
     let trimmed = email.trim();
@@ -1074,7 +1074,7 @@ pub fn mask_emails_in_json_value(value: &mut serde_json::Value) {
 }
 
 /// Scans `input` in strictly linear O(n) time and masks every email address in place
-/// (`alice@example.test` -> `a***@example.test`, `o'brien@x.com` -> `o***@x.com`), including
+/// (`alice@example.test` -> `a***@example.test`, `o'brien@example.com` -> `o***@example.com`), including
 /// URL-encoded `%40` forms and pre-truncated `<local>@<domain-prefix>…` tails.
 ///
 /// When `input` is parseable JSON object/array text, masks decoded strings and decoded object keys
@@ -1161,7 +1161,7 @@ pub fn mask_straddling_emails_at_char_limit(input: &str, cut_chars: usize) -> St
 
 /// Extracts all distinct normalized lowercase email addresses embedded anywhere in `input`,
 /// supporting display names (`"Alice Smith <alice@example.test>"`), `mailto:` URIs,
-/// comma/semicolon-separated lists, `o'brien@x.com`, JSON escapes, and `%40`/`%2B`-encoded forms.
+/// comma/semicolon-separated lists, `o'brien@example.com`, JSON escapes, and `%40`/`%2B`-encoded forms.
 ///
 /// Preserves first-seen order and skips already-masked (`a***@domain`, `***@domain`) and
 /// non-email tokens (e.g. `pkg@1.2.3`).
@@ -4094,8 +4094,8 @@ mod tests {
             "alice@example.test"
         );
         assert_eq!(
-            normalize_recipient_email("o'brien@x.com").unwrap(),
-            "o'brien@x.com"
+            normalize_recipient_email("o'brien@example.com").unwrap(),
+            "o'brien@example.com"
         );
         assert!(normalize_recipient_email("").is_err());
         assert!(normalize_recipient_email("   ").is_err());
@@ -4106,15 +4106,21 @@ mod tests {
         assert!(normalize_recipient_email("alice@bad..test").is_err());
         // Non-ASCII accented names & IDN domains are rejected fail-closed.
         assert!(normalize_recipient_email("josé@example.com").is_err());
-        assert!(normalize_recipient_email("alice@münchen.de").is_err());
+        assert!(normalize_recipient_email("alice@münchen.example").is_err());
 
         assert_eq!(
             mask_email_address("alice@example.test"),
             "a***@example.test"
         );
         assert_eq!(mask_email_address("a@example.test"), "***@example.test");
-        assert_eq!(mask_email_address("o'brien@x.com"), "o***@x.com");
-        assert_eq!(mask_emails_in_str("o'brien@x.com"), "o***@x.com");
+        assert_eq!(
+            mask_email_address("o'brien@example.com"),
+            "o***@example.com"
+        );
+        assert_eq!(
+            mask_emails_in_str("o'brien@example.com"),
+            "o***@example.com"
+        );
         assert_eq!(
             mask_emails_in_str("sent to Alice@Example.Test and bob@example.test; pkg@1.2.3"),
             "sent to a***@example.test and b***@example.test; pkg@1.2.3"

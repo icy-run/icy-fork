@@ -579,7 +579,7 @@ egress_tools = ["send"]
 token_sha256 = "{}"
 trusted_harness = false
 
-[agents.icy-harness]
+[agents.trusted-runner]
 token_sha256 = "{}"
 trusted_harness = true
 
@@ -727,7 +727,7 @@ verdict = "allow"
         .iter()
         .find(|r| r.session_id == "sess-harness")
         .expect("harness audit row");
-    assert_eq!(harness_row.agent_id, "icy-harness");
+    assert_eq!(harness_row.agent_id, "trusted-runner");
     assert_eq!(harness_row.task_id.as_deref(), Some("task-epoch-42"));
 
     let _ = shutdown_tx.send(());

@@ -1,8 +1,8 @@
-//! Deterministic evaluator for Dogwood-lowered parameterized SQLite temporal queries.
+//! Deterministic evaluator for compiled parameterized SQLite temporal queries.
 //!
 //! Executes strictly read-only `SELECT` queries lowered at policy-load time by `icy-config`
 //! against `icy-store-sqlite`, binding `(session_id, agent_id, now - window_secs)` without any
-//! runtime MFOTL/Dogwood interpreter or string interpolation.
+//! runtime temporal-rule interpreter or string interpolation.
 
 use chrono::{DateTime, Duration, Utc};
 use icy_config::{LoweredTemporalQuery, TemporalBindParam};

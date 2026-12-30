@@ -46,7 +46,7 @@ pub struct OwnerScopePolicy {
     /// Explicit owner feature branch names (e.g. `"feat/my-task"`).
     #[serde(default)]
     pub own_branches: BTreeSet<String>,
-    /// Allowed owner feature branch prefixes (e.g. `"feat/"`, `"feature/"`, `"daniel/"`).
+    /// Allowed owner feature branch prefixes (e.g. `"feat/"`, `"feature/"`, `"dev/"`).
     #[serde(default)]
     pub own_branch_prefixes: Vec<String>,
     /// Protected branches that are NEVER eligible for `scope_verified = true`.

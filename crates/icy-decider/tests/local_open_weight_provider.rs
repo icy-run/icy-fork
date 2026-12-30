@@ -15,9 +15,9 @@ use axum::routing::post;
 use axum::{Json, Router};
 use icy_decider::{
     CalibrationConfig, CalibrationSource, CascadeThresholds, DeciderConfig, DeciderEngine,
-    DeciderError, DeciderInput, FastScore, FastScoreRequest, GATE_C_MIN_OWNER_LABELS, JudgeRequest,
-    JudgeVerdict, LocalOpenWeightBackend, LocalOpenWeightConfig, LocalOpenWeightFactory,
-    LocalOpenWeightProvider, LocalRiskPlugin, ModelProvider, OrcaRouterConfig, ProviderError,
+    DeciderError, DeciderInput, FastScore, FastScoreRequest, GATE_C_MIN_OWNER_LABELS,
+    HttpRouterConfig, JudgeRequest, JudgeVerdict, LocalOpenWeightBackend, LocalOpenWeightConfig,
+    LocalOpenWeightFactory, LocalOpenWeightProvider, LocalRiskPlugin, ModelProvider, ProviderError,
     ProviderRegistry, RedactedApiKey, SkuPolicy, TaintState, Verdict,
     pretrained_conservative_thresholds,
 };
@@ -313,8 +313,8 @@ async fn owner_gate_c_strictly_requires_2000_labels_across_providers_and_engine(
     assert!(report.gate_c_satisfied);
     assert_eq!(report.owner_label_count, 2_000);
 
-    // 3. OrcaRouterConfig also enforces GATE-C when switched to OwnerGateC.
-    let mut orca_cfg = OrcaRouterConfig::new(
+    // 3. HttpRouterConfig also enforces GATE-C when switched to OwnerGateC.
+    let mut orca_cfg = HttpRouterConfig::new(
         Url::parse("https://api.example.com").unwrap(),
         RedactedApiKey::new("sk-test-EXAMPLE-gate-c").unwrap(),
     )

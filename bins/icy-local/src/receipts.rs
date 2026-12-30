@@ -4,7 +4,7 @@
 //! answers, and copies the newest receipt's number and hash to a private GitHub repository. Each
 //! copy is a new, empty-handed file: its name holds all there is to know.
 //!
-//! It also notes the newest receipt in `~/.icy` ([`crate::receipt_record`]).
+//! It also notes the newest receipt in `~/.icy` (`crate::receipt_record`).
 //!
 //! A failed copy never stops a call. It is logged, tried again, and `icy audit verify` shows how far
 //! the copy reaches.

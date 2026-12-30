@@ -5,7 +5,7 @@
 //!   (`query_campaign`, `query_ad_group`, `query_target`, with or without the
 //!   `campaign_management-` prefix), enforced fail-closed before every outbound call.
 //! - Reuses the pinned [`UpstreamManager`] HTTP client (or standalone host-pinned
-//!   [`HttpUpstreamClient`]s with redirects disabled in tests) so auth headers and
+//!   `HttpUpstreamClient`s with redirects disabled in tests) so auth headers and
 //!   `Mcp-Session-Id` stay pinned to the configured account upstream.
 //! - Follows `nextToken` pagination across every configured `adProductFilter` value with
 //!   explicit loop detection (repeated token) and page-cap protection, reporting

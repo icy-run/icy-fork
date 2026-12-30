@@ -40,7 +40,7 @@ listen = "127.0.0.1:8737"
 default_verdict = "ask"          # fail-closed default
 approval_timeout_secs = 120      # timeout -> DENY
 fatigue_cap_15m = 10             # auto-pause session on alert flood
-extra_cedar_dir = "./policies"   # optional power-user Cedar/Dogwood escape hatch
+extra_cedar_dir = "./policies"   # optional power-user Cedar policy escape hatch
 
 [cloud]
 relay_url = "wss://app.icy.run/v1/relay"

@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use icy_config::{DeciderMode, DeciderSettings};
 use icy_decider::{
-    BreakerState, DEFAULT_LAYA_TIMEOUT, DeciderConfig, DeciderEngine, DeciderInput, LayaConfig,
-    LayaProvider, ModelProvider, OrcaRouterConfig, OrcaRouterProvider, OwnerApprovalReset,
-    RedactedApiKey,
+    BreakerState, DEFAULT_LOCAL_FAST_TIMEOUT, DeciderConfig, DeciderEngine, DeciderInput,
+    HttpRouterConfig, HttpRouterProvider, LocalFastConfig, LocalFastProvider, ModelProvider,
+    OwnerApprovalReset, RedactedApiKey,
 };
 use icy_pdp::PdpDecision;
 use icy_types::{CanonicalCall, Verdict};
@@ -28,7 +28,7 @@ use crate::error::{LocalError, LocalResult};
 pub struct DeciderOutcome {
     /// Verdict contributed by the semantic decider (`max`ed with Ring-0 and PDP).
     pub verdict: Verdict,
-    /// Optional per-family JEV fast-classifier probabilities recorded into [`icy_types::AuditRow`].
+    /// Optional per-family fast-classifier probabilities recorded into [`icy_types::AuditRow`].
     pub jev_probs: Option<BTreeMap<String, f64>>,
     /// Optional second-tier semantic judge verdict recorded into [`icy_types::AuditRow`].
     pub second_judge_verdict: Option<Verdict>,
@@ -103,35 +103,35 @@ pub fn decider_from_settings(
         DeciderMode::Shadow => true,
         DeciderMode::Enforce => false,
     };
-    let (Some(laya_url), Some(laya_model), Some(base_url), Some(key_file)) = (
-        &settings.laya_url,
-        &settings.laya_model,
+    let (Some(fast_url), Some(fast_model), Some(base_url), Some(key_file)) = (
+        &settings.fast_url,
+        &settings.fast_model,
         &settings.base_url,
         &settings.api_key_file,
     ) else {
         return Err(LocalError::Gateway(
-            "[decider] needs laya_url, laya_model, base_url and api_key_file".to_owned(),
+            "[decider] needs fast_url, fast_model, base_url and api_key_file".to_owned(),
         ));
     };
     let parse = |name: &str, url: &str| {
         Url::parse(url)
             .map_err(|err| LocalError::Gateway(format!("[decider] {name} is invalid: {err}")))
     };
-    let judge = OrcaRouterProvider::new(OrcaRouterConfig::new(
+    let judge = HttpRouterProvider::new(HttpRouterConfig::new(
         parse("base_url", base_url)?,
         RedactedApiKey::from_file(key_file)?,
     )?)?;
-    let laya = LayaConfig {
-        base_url: parse("laya_url", laya_url)?,
-        model: laya_model.clone(),
+    let fast_cfg = LocalFastConfig {
+        base_url: parse("fast_url", fast_url)?,
+        model: fast_model.clone(),
         api_key: settings
-            .laya_key_file
+            .fast_key_file
             .as_ref()
             .map(RedactedApiKey::from_file)
             .transpose()?,
-        timeout: DEFAULT_LAYA_TIMEOUT,
+        timeout: DEFAULT_LOCAL_FAST_TIMEOUT,
     };
-    let provider = Arc::new(LayaProvider::new(laya, Arc::new(judge))?);
+    let provider = Arc::new(LocalFastProvider::new(fast_cfg, Arc::new(judge))?);
     let adapter =
         IcyDeciderAdapter::new(provider, DeciderConfig::default())?.with_shadow_mode(shadow);
     tracing::info!(shadow, "semantic decider is on");

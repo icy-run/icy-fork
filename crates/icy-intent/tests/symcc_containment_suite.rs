@@ -42,7 +42,7 @@ macro_rules! workspace {
 
 fn make_owner() -> VerifiedOwnerIdentity {
     VerifiedOwnerIdentity::from_verified_auth(
-        "owner-daniel",
+        "owner-primary",
         OwnerAuthMethod::Ed25519DeviceKey,
         [0xAB; 32],
     )
@@ -1447,7 +1447,7 @@ async fn backtranslation_is_deterministic_and_flags_ambiguous_grants_for_owner_r
     assert_eq!(tight_record.audit_row.final_verdict, Verdict::Allow);
     assert_eq!(
         tight_record.audit_row.approved_by.as_deref(),
-        Some("owner-daniel")
+        Some("owner-primary")
     );
 
     // Broad, ambiguous T2 grant with vague prompt + wildcards + unconfirmed egress -> high ambiguity!

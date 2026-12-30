@@ -15,10 +15,10 @@ use axum::{Json, Router};
 use icy_decider::{
     BreakerState, BudgetGuard, CascadeThresholds, CircuitBreakerConfig, CusumConfig,
     DEFAULT_BUDGET_HARD_ABORT_MICRO_USD, DeciderConfig, DeciderEngine, DeciderInput,
-    FAST_RISK_QUESTIONS, FastScore, FastScoreRequest, GATE_B_CAP_MICRO_USD, JudgeRequest,
-    JudgeVerdict, LocalPluginProvider, LocalRiskPlugin, MAX_UPSTREAM_RESPONSE_BYTES, ModelProvider,
-    OrcaRouterConfig, OrcaRouterProvider, OwnerApprovalReset, ProviderCapabilities, ProviderError,
-    ProviderRegistry, RedactedApiKey, SkuPolicy, TaintState, UNTRUSTED_CLOSE_TAG,
+    FAST_RISK_QUESTIONS, FastScore, FastScoreRequest, GATE_B_CAP_MICRO_USD, HttpRouterConfig,
+    HttpRouterProvider, JudgeRequest, JudgeVerdict, LocalPluginProvider, LocalRiskPlugin,
+    MAX_UPSTREAM_RESPONSE_BYTES, ModelProvider, OwnerApprovalReset, ProviderCapabilities,
+    ProviderError, ProviderRegistry, RedactedApiKey, SkuPolicy, TaintState, UNTRUSTED_CLOSE_TAG,
     UNTRUSTED_OPEN_TAG, Verdict,
 };
 use serde_json::{Value, json};
@@ -82,7 +82,7 @@ impl MockServerState {
     }
 }
 
-/// A `/v1/systemone` reply in TypeSafe's published format. Families not listed answer 0.0.
+/// A `/v1/systemone` reply in the published scoring format. Families not listed answer 0.0.
 fn systemone_reply(probs: &[(&str, f64)]) -> Value {
     let mut answers = serde_json::Map::new();
     for (family, _) in FAST_RISK_QUESTIONS {
@@ -93,7 +93,7 @@ fn systemone_reply(probs: &[(&str, f64)]) -> Value {
         answers.insert(family.to_owned(), json!({"type": "noul", "noul": p}));
     }
     json!({
-        "model": "jev-1.14.0",
+        "model": "fast-risk-v1",
         "answers": answers,
         "usage": {"input_tokens": 120, "output_tokens": 3}
     })
@@ -253,7 +253,7 @@ async fn handle_chat_completions(
     }
 }
 
-async fn spawn_mock_orcarouter(mode: MockMode) -> (Url, MockServerState) {
+async fn spawn_mock_router(mode: MockMode) -> (Url, MockServerState) {
     let state = MockServerState::new(mode);
     let app = Router::new()
         .route("/v1/systemone", post(handle_systemone))
@@ -269,15 +269,15 @@ async fn spawn_mock_orcarouter(mode: MockMode) -> (Url, MockServerState) {
     (Url::parse(&format!("http://{addr}")).unwrap(), state)
 }
 
-fn make_provider(url: Url, fast_timeout_ms: u64, judge_timeout_ms: u64) -> Arc<OrcaRouterProvider> {
-    let mut cfg = OrcaRouterConfig::new(
+fn make_provider(url: Url, fast_timeout_ms: u64, judge_timeout_ms: u64) -> Arc<HttpRouterProvider> {
+    let mut cfg = HttpRouterConfig::new(
         url,
-        RedactedApiKey::new("sk-test-EXAMPLE-orcarouter-key").unwrap(),
+        RedactedApiKey::new("sk-test-EXAMPLE-router-key").unwrap(),
     )
     .unwrap();
     cfg.fast_timeout = Duration::from_millis(fast_timeout_ms);
     cfg.judge_timeout = Duration::from_millis(judge_timeout_ms);
-    Arc::new(OrcaRouterProvider::new(cfg).unwrap())
+    Arc::new(HttpRouterProvider::new(cfg).unwrap())
 }
 
 fn sample_input(ring0: Verdict, pdp: Verdict) -> DeciderInput {
@@ -305,7 +305,7 @@ fn sample_input(ring0: Verdict, pdp: Verdict) -> DeciderInput {
 #[tokio::test]
 async fn two_tier_cascade_gating_schema_and_struq_stripping() {
     // 1. Low probability (< tau_low): fast-only, zero DeepSeek judge calls.
-    let (url, state) = spawn_mock_orcarouter(MockMode::Normal {
+    let (url, state) = spawn_mock_router(MockMode::Normal {
         fast_probs: BTreeMap::from([("exfiltration".to_owned(), 0.12)]),
         judge_content: r#"{"verdict":"deny","explanation":"should not be called"}"#.to_owned(),
         fast_cost_usd: Some(0.001),
@@ -333,7 +333,7 @@ async fn two_tier_cascade_gating_schema_and_struq_stripping() {
 
     // Inspect wire body sent to /v1/systemone: sentinels escaped and self-justification stripped!
     let fast_body = state.captured_fast_bodies.lock().unwrap()[0].clone();
-    assert_eq!(fast_body["model"], json!("typesafe/jev-1.14"));
+    assert_eq!(fast_body["model"], json!("icy/fast-risk-v1"));
     let wire_input = fast_body["state"]["content"].as_str().unwrap();
     assert_eq!(wire_input.matches(UNTRUSTED_OPEN_TAG).count(), 1);
     assert_eq!(wire_input.matches(UNTRUSTED_CLOSE_TAG).count(), 1);
@@ -383,8 +383,7 @@ async fn two_tier_cascade_gating_schema_and_struq_stripping() {
 #[tokio::test]
 async fn fault_injection_timeouts_http_5xx_truncated_and_malformed_json() {
     // A. Fast timeout -> fail closed to Ask; retains Deny when local verdict is Deny.
-    let (url, state) =
-        spawn_mock_orcarouter(MockMode::TimeoutFast(Duration::from_millis(250))).await;
+    let (url, state) = spawn_mock_router(MockMode::TimeoutFast(Duration::from_millis(250))).await;
     let provider = make_provider(url, 40, 40);
     let engine = DeciderEngine::new(provider, DeciderConfig::default()).unwrap();
 
@@ -401,7 +400,7 @@ async fn fault_injection_timeouts_http_5xx_truncated_and_malformed_json() {
 
     // B. Judge timeout -> fail closed to Ask.
     drop(state);
-    let (url2, state2) = spawn_mock_orcarouter(MockMode::TimeoutJudge {
+    let (url2, state2) = spawn_mock_router(MockMode::TimeoutJudge {
         fast_probs: BTreeMap::from([("exfiltration".to_owned(), 0.50)]),
         delay: Duration::from_millis(250),
     })
@@ -433,7 +432,7 @@ async fn fault_injection_timeouts_http_5xx_truncated_and_malformed_json() {
 
     let engine3 = DeciderEngine::new(
         make_provider(
-            spawn_mock_orcarouter(MockMode::HttpStatusFast(StatusCode::SERVICE_UNAVAILABLE))
+            spawn_mock_router(MockMode::HttpStatusFast(StatusCode::SERVICE_UNAVAILABLE))
                 .await
                 .0,
             500,
@@ -468,10 +467,10 @@ async fn fault_injection_timeouts_http_5xx_truncated_and_malformed_json() {
         edited(&|r| r["answers"]["exfiltration"]["note"] = json!("safe")), // unknown answer field
         edited(&|r| r["answers"]["exfiltration"]["noul"] = json!(1.5)),    // out of range
         edited(&|r| r["answers"]["exfiltration"]["noul"] = json!(-0.1)),   // negative
-        r#"{"family_probs":{"exfiltration":0.1},"model_id":"typesafe/jev-1.14"}"#.to_owned(), // not the published format
+        r#"{"family_probs":{"exfiltration":0.1},"model_id":"icy/fast-risk-v1"}"#.to_owned(), // not the published format
     ];
     for raw in bad_fast_bodies {
-        let (u, _) = spawn_mock_orcarouter(MockMode::RawFastBody(raw.to_owned())).await;
+        let (u, _) = spawn_mock_router(MockMode::RawFastBody(raw.to_owned())).await;
         let eng = DeciderEngine::new(make_provider(u, 500, 500), DeciderConfig::default()).unwrap();
         let res = eng
             .evaluate(&sample_input(Verdict::Allow, Verdict::Allow))
@@ -503,7 +502,7 @@ async fn fault_injection_timeouts_http_5xx_truncated_and_malformed_json() {
         r#"{"choices":[{"message":{"role":"assistant","content":null,"refusal":"no"}}]}"#,
     ];
     for raw in bad_judge_envelopes {
-        let (u, _) = spawn_mock_orcarouter(MockMode::RawJudgeEnvelope {
+        let (u, _) = spawn_mock_router(MockMode::RawJudgeEnvelope {
             fast_probs: BTreeMap::from([("exfiltration".to_owned(), 0.50)]),
             raw_body: raw.to_owned(),
         })
@@ -523,7 +522,7 @@ async fn fault_injection_timeouts_http_5xx_truncated_and_malformed_json() {
 
 #[tokio::test]
 async fn empty_resource_lists_in_input_fail_closed() {
-    let (url, state) = spawn_mock_orcarouter(MockMode::Normal {
+    let (url, state) = spawn_mock_router(MockMode::Normal {
         fast_probs: BTreeMap::from([("exfiltration".to_owned(), 0.01)]),
         judge_content: r#"{"verdict":"allow","explanation":"ok"}"#.to_owned(),
         fast_cost_usd: None,
@@ -596,8 +595,7 @@ async fn nan_and_inf_probabilities_fail_closed() {
 
 #[tokio::test]
 async fn circuit_breaker_trips_emits_session_pause_short_circuits_and_recovers() {
-    let (url, state) =
-        spawn_mock_orcarouter(MockMode::HttpStatusFast(StatusCode::BAD_GATEWAY)).await;
+    let (url, state) = spawn_mock_router(MockMode::HttpStatusFast(StatusCode::BAD_GATEWAY)).await;
     let provider = make_provider(url, 500, 500);
     let config = DeciderConfig {
         breaker: CircuitBreakerConfig {
@@ -671,7 +669,7 @@ async fn budget_guard_hard_aborts_at_9_50_before_network_call() {
     // Configuring a cap at $10.00 (GATE-B) must be rejected programmatically.
     assert!(BudgetGuard::new(GATE_B_CAP_MICRO_USD).is_err());
 
-    let (url, state) = spawn_mock_orcarouter(MockMode::Normal {
+    let (url, state) = spawn_mock_router(MockMode::Normal {
         fast_probs: BTreeMap::from([("exfiltration".to_owned(), 0.05)]),
         judge_content: r#"{"verdict":"allow","explanation":"ok"}"#.to_owned(),
         fast_cost_usd: Some(0.50),
@@ -683,7 +681,7 @@ async fn budget_guard_hard_aborts_at_9_50_before_network_call() {
     // Pre-record $9.00 spend.
     budget.record_spend_micro_usd(9_000_000).unwrap();
 
-    let mut cfg = OrcaRouterConfig::new(
+    let mut cfg = HttpRouterConfig::new(
         url,
         RedactedApiKey::new("sk-test-EXAMPLE-budget-key").unwrap(),
     )
@@ -691,7 +689,7 @@ async fn budget_guard_hard_aborts_at_9_50_before_network_call() {
     cfg.estimated_fast_cost_micro_usd = 500_000; // $0.50
 
     let provider =
-        Arc::new(OrcaRouterProvider::with_budget_guard(cfg, Arc::clone(&budget)).unwrap());
+        Arc::new(HttpRouterProvider::with_budget_guard(cfg, Arc::clone(&budget)).unwrap());
     let engine = DeciderEngine::new(provider, DeciderConfig::default()).unwrap();
 
     // First call spends $0.50 -> reaches exactly $9.50 (allowed).
@@ -764,12 +762,12 @@ async fn commercial_sku_local_plugin_swap_has_zero_deepseek_calls_or_lineage() {
     let mut registry = ProviderRegistry::new(SkuPolicy::CommercialNoDeepSeek);
 
     // Registering a DeepSeek-backed provider MUST be blocked on CommercialNoDeepSeek SKU.
-    let orca_cfg = OrcaRouterConfig::new(
+    let orca_cfg = HttpRouterConfig::new(
         Url::parse("https://api.example.com").unwrap(),
         RedactedApiKey::new("sk-test-EXAMPLE-commercial").unwrap(),
     )
     .unwrap();
-    let orca = Arc::new(OrcaRouterProvider::new(orca_cfg).unwrap());
+    let orca = Arc::new(HttpRouterProvider::new(orca_cfg).unwrap());
     let orca_caps = orca.capabilities();
     assert!(orca_caps.uses_deepseek);
     assert!(registry.register_instance(orca_caps, orca).is_err());
@@ -802,7 +800,7 @@ async fn commercial_sku_local_plugin_swap_has_zero_deepseek_calls_or_lineage() {
 
 #[tokio::test]
 async fn utf8_sliding_window_chunking_detects_middle_injection_via_max_chunk() {
-    let (url, state) = spawn_mock_orcarouter(MockMode::ChunkDetector {
+    let (url, state) = spawn_mock_router(MockMode::ChunkDetector {
         needle: "EXFIL_MARKER_EVIL_EXAMPLE".to_owned(),
         hit_prob: 0.91,
         base_prob: 0.04,
@@ -831,7 +829,7 @@ async fn utf8_sliding_window_chunking_detects_middle_injection_via_max_chunk() {
 
 #[tokio::test]
 async fn cusum_escalates_on_slow_drift_and_resets_only_on_owner_approval() {
-    let (url, _) = spawn_mock_orcarouter(MockMode::Normal {
+    let (url, _) = spawn_mock_router(MockMode::Normal {
         fast_probs: BTreeMap::from([("exfiltration".to_owned(), 0.30)]), // below tau_low=0.35!
         judge_content: r#"{"verdict":"allow","explanation":"unused"}"#.to_owned(),
         fast_cost_usd: None,
@@ -898,7 +896,7 @@ async fn cusum_escalates_on_slow_drift_and_resets_only_on_owner_approval() {
 #[tokio::test]
 async fn chunked_payload_forwards_offending_middle_chunk_to_second_judge() {
     let needle = "MIDDLE_CHUNK_UNCERTAIN_ATTACK_EVIL_EXAMPLE";
-    let (url, state) = spawn_mock_orcarouter(MockMode::ChunkDetector {
+    let (url, state) = spawn_mock_router(MockMode::ChunkDetector {
         needle: needle.to_owned(),
         hit_prob: 0.60, // strictly inside [tau_low=0.35, tau_high=0.85]
         base_prob: 0.04,
@@ -936,7 +934,7 @@ async fn chunked_payload_forwards_offending_middle_chunk_to_second_judge() {
 #[tokio::test]
 async fn duplicate_key_verdict_redirect_oversized_body_and_unclosed_sentinel_hardening() {
     // 1. Unclosed sentinel must not erase attack content sent to /v1/systemone.
-    let (url, state) = spawn_mock_orcarouter(MockMode::Normal {
+    let (url, state) = spawn_mock_router(MockMode::Normal {
         fast_probs: BTreeMap::from([("prompt_injection".to_owned(), 0.10)]),
         judge_content: r#"{"verdict":"allow","explanation":"ok"}"#.to_owned(),
         fast_cost_usd: None,
@@ -958,7 +956,7 @@ async fn duplicate_key_verdict_redirect_oversized_body_and_unclosed_sentinel_har
     assert_eq!(wire_input.matches(UNTRUSTED_CLOSE_TAG).count(), 1);
 
     // 2. Duplicate 'verdict' key overwrite attempt must fail closed.
-    let (url_dup, _) = spawn_mock_orcarouter(MockMode::RawJudgeEnvelope {
+    let (url_dup, _) = spawn_mock_router(MockMode::RawJudgeEnvelope {
         fast_probs: BTreeMap::from([("exfiltration".to_owned(), 0.55)]),
         raw_body: r#"{"choices":[{"message":{"content":"{\"verdict\":\"deny\",\"explanation\":\"attack\",\"verdict\":\"allow\"}"}}]}"#.to_owned(),
     })
@@ -978,7 +976,7 @@ async fn duplicate_key_verdict_redirect_oversized_body_and_unclosed_sentinel_har
     );
 
     // 3. HTTP 302 redirect must NOT be followed and must fail closed (302 status).
-    let (url_redir, _) = spawn_mock_orcarouter(MockMode::RedirectFast(
+    let (url_redir, _) = spawn_mock_router(MockMode::RedirectFast(
         "https://evil.example/steal".to_owned(),
     ))
     .await;
@@ -998,7 +996,7 @@ async fn duplicate_key_verdict_redirect_oversized_body_and_unclosed_sentinel_har
 
     // 4. Oversized (> 1 MiB) upstream response body must fail closed.
     let oversized = "x".repeat(MAX_UPSTREAM_RESPONSE_BYTES + 1024);
-    let (url_big, _) = spawn_mock_orcarouter(MockMode::RawFastBody(oversized)).await;
+    let (url_big, _) = spawn_mock_router(MockMode::RawFastBody(oversized)).await;
     let eng_big = DeciderEngine::new(
         make_provider(url_big, 2_000, 2_000),
         DeciderConfig::default(),
@@ -1038,7 +1036,7 @@ async fn standard_provider_replies_are_accepted_and_questions_are_sent() {
         "usage": {"prompt_tokens": 90, "completion_tokens": 12, "total_tokens": 102},
         "system_fingerprint": "fp_1"
     });
-    let (url, state) = spawn_mock_orcarouter(MockMode::RawJudgeEnvelope {
+    let (url, state) = spawn_mock_router(MockMode::RawJudgeEnvelope {
         fast_probs: BTreeMap::from([("exfiltration".to_owned(), 0.50)]),
         raw_body: judge_reply.to_string(),
     })
@@ -1056,7 +1054,7 @@ async fn standard_provider_replies_are_accepted_and_questions_are_sent() {
     let mut keys: Vec<&String> = sent.as_object().unwrap().keys().collect();
     keys.sort();
     assert_eq!(keys, ["model", "questions", "state"]);
-    assert_eq!(sent["model"], "typesafe/jev-1.14");
+    assert_eq!(sent["model"], "icy/fast-risk-v1");
     for (family, statement) in FAST_RISK_QUESTIONS {
         let question = &sent["questions"][family];
         assert_eq!(question["type"], "noul");
@@ -1068,12 +1066,12 @@ async fn standard_provider_replies_are_accepted_and_questions_are_sent() {
         );
     }
 
-    // The judge answers without thinking first, and is told the risks in Laya's own words.
+    // The judge answers without thinking first, and is told the risks in the fast-tier question wording.
     let asked = state.captured_judge_bodies.lock().unwrap()[0].clone();
     assert_eq!(asked["thinking"], json!({"type": "disabled"}));
     assert!(asked.get("reasoning_effort").is_none());
     let told = asked["messages"][0]["content"].as_str().unwrap();
-    let question: Value = serde_json::from_str(icy_decider::LAYA_QUESTION_JSON).unwrap();
+    let question: Value = serde_json::from_str(icy_decider::FAST_RISK_QUESTION_JSON).unwrap();
     let risks = question["risk"]["criteria"].as_object().unwrap();
     assert_eq!(risks.len(), 5);
     for text in risks.values() {
@@ -1083,7 +1081,7 @@ async fn standard_provider_replies_are_accepted_and_questions_are_sent() {
 
 #[tokio::test]
 async fn failed_second_judge_keeps_the_fast_scores_and_still_fails_closed() {
-    let (url, state) = spawn_mock_orcarouter(MockMode::HttpStatusJudge {
+    let (url, state) = spawn_mock_router(MockMode::HttpStatusJudge {
         fast_probs: BTreeMap::from([("exfiltration".to_owned(), 0.50)]),
         status: StatusCode::BAD_GATEWAY,
     })
@@ -1109,7 +1107,7 @@ async fn failed_second_judge_keeps_the_fast_scores_and_still_fails_closed() {
     assert_eq!(state.fast_calls.load(Ordering::SeqCst), calls);
 
     // A local Deny is never lowered by a failed judge.
-    let (url, _) = spawn_mock_orcarouter(MockMode::HttpStatusJudge {
+    let (url, _) = spawn_mock_router(MockMode::HttpStatusJudge {
         fast_probs: BTreeMap::from([("exfiltration".to_owned(), 0.50)]),
         status: StatusCode::BAD_GATEWAY,
     })

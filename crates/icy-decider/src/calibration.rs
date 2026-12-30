@@ -195,7 +195,7 @@ impl CalibrationConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CalibrationReport {
-    /// Stable provider identifier (e.g. `"local-open-weight-http"`, `"orcarouter"`).
+    /// Stable provider identifier (e.g. `"local-open-weight-http"`, `"http-router"`).
     pub provider_name: String,
     /// Active primary model name or identifier.
     pub model_name: String,

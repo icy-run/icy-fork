@@ -2103,7 +2103,7 @@ async fn rejects_empty_invalid_and_accented_idn_recipient_inputs_fail_closed() {
         "alice bob@example.test",
         "alice\n@example.test",
         "josé@example.test",
-        "alice@münchen.de",
+        "alice@münchen.example",
     ] {
         let err = store
             .erase_recipient(bad, &key, ErasureOptions::default())
@@ -2378,7 +2378,7 @@ async fn display_name_mailto_comma_list_and_percent40_events_are_indexed_and_scr
     let nested = json!({
         "message": {
             "recipient_email": "Alice Smith <alice@example.test>",
-            "cc": ["bob@example.test", "malice@example.test", "o'brien@x.com"]
+            "cc": ["bob@example.test", "malice@example.test", "o'brien@example.com"]
         }
     });
     assert_eq!(
@@ -2387,7 +2387,7 @@ async fn display_name_mailto_comma_list_and_percent40_events_are_indexed_and_scr
             "alice@example.test",
             "bob@example.test",
             "malice@example.test",
-            "o'brien@x.com"
+            "o'brien@example.com"
         ]
     );
 
