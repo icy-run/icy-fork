@@ -153,7 +153,7 @@ impl Default for ScorerScratch {
     }
 }
 
-/// Unified hot-path scorer trait implemented by `icy-mdl`, `icy-vsa`, `icy-esn`, and `icy-vega`.
+/// Unified hot-path scorer trait implemented by downstream local ML scorers.
 pub trait LocalScorer: Send + Sync {
     fn name(&self) -> &'static str;
     fn score(&self, ctx: &LocalCallContext<'_>, scratch: &mut ScorerScratch) -> ComponentSignal;

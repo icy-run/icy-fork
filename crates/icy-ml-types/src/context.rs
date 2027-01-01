@@ -198,7 +198,7 @@ pub struct Span<'a> {
     pub is_untrusted: bool,
 }
 
-/// ResidualAuth support and revocation lineage counters carried into `icy-esn`.
+/// ResidualAuth support and revocation lineage counters carried into downstream local ML scorers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineageCounters {
     pub active_tainted_parents: u16,

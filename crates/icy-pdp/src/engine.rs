@@ -2,7 +2,7 @@
 //!
 //! Combines:
 //! 1. Load-time `cedar-policy-symcc` floor-verification gating (zero hot-path SMT),
-//! 2. Dogwood-lowered parameterized SQLite temporal query evaluation,
+//! 2. Compiled parameterized SQLite temporal query evaluation,
 //! 3. 2-axis taint lattice resolution & persistent file/memory taint propagation,
 //! 4. Exact `rust_decimal::Decimal` sliding-window spend quota & new-payee evaluation,
 //! 5. Reused `cedar-policy = "4.16.0"` hot-path evaluation (target < 50 µs),
@@ -150,7 +150,7 @@ pub struct PdpDecision {
     pub provenance: Vec<ProvenanceEntry>,
     /// Deterministic machine-readable audit reasons (policy IDs, Rule-of-Two, spend, temporal).
     pub reasons: Vec<String>,
-    /// Names of Dogwood-lowered temporal rules triggered during evaluation.
+    /// Names of compiled temporal rules triggered during evaluation.
     pub triggered_temporal_rules: Vec<String>,
     /// `true` if a monetary spend cap, currency check, or Decimal arithmetic check failed closed.
     pub spend_exceeded: bool,
@@ -262,7 +262,7 @@ impl Drop for EvalReservationGuard<'_> {
 /// embedded [`SqliteStore`], and reused `cedar-policy` v4.16.0 [`Authorizer`].
 ///
 /// Supports atomic lock-safe hot swapping of verified bundles via [`Self::swap_bundle`].
-/// Performs ZERO runtime Dogwood interpretation and ZERO hot-path SMT calls.
+/// Performs ZERO runtime temporal-rule interpretation and ZERO hot-path SMT calls.
 #[derive(Debug)]
 pub struct PdpEngine {
     bundle: RwLock<Arc<CompiledPolicyBundle>>,
@@ -594,7 +594,7 @@ impl PdpEngine {
     /// Evaluates a canonicalized tool call end-to-end through the deterministic PDP pipeline:
     /// 1. Request structural validation & consistent policy bundle snapshot,
     /// 2. 2-axis taint lattice resolution across session, persistent file/memory artifacts, and input,
-    /// 3. Dogwood-lowered SQLite temporal query evaluation,
+    /// 3. Compiled SQLite temporal query evaluation,
     /// 4. Exact `Decimal` sliding-window spend quota & new-payee evaluation,
     /// 5. Cedar v4.16.0 hot-path authorization + shadow `dry_run = true` rule evaluation,
     /// 6. Explicit Rust defense-in-depth floors (Rule-of-Two, spend, new-payee, temporal, path),
@@ -669,7 +669,7 @@ impl PdpEngine {
 
         reasons.extend(spend.reasons);
 
-        // 4. Classify tool once & populate Cedar v4.16.0 context (incorporating Dogwood temporal checks).
+        // 4. Classify tool once & populate Cedar v4.16.0 context (incorporating compiled temporal checks).
         let tool_meta = bundle.tool_metadata(&call.namespaced_tool);
         let taint_untrusted = resolved_taint.effective_taint.trust == TrustLevel::Untrusted;
         let taint_sensitive = resolved_taint.effective_taint.sens == SensitivityLevel::Sensitive;

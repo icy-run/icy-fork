@@ -139,13 +139,13 @@ new_payee_requires_ask = true
 # export_window_secs = 600
 
 # Off by default. "shadow" scores calls and logs the result; "enforce" can also raise a verdict.
-# Laya scores every call on this computer. Unclear calls also go to a second judge at base_url:
+# A local fast classifier scores every call on this computer. Unclear calls also go to a second judge at base_url:
 # their arguments, tool descriptions and recent third-party tool output, with detected secrets
 # replaced first (needs [sealed_handles] enabled = true).
 # [decider]
 # mode = "shadow"
-# laya_url = "http://127.0.0.1:8000"
-# laya_model = "<name laya-serve knows it by>"
+# fast_url = "http://127.0.0.1:8000"
+# fast_model = "<model name served at fast_url>"
 # base_url = "https://<second judge's provider>"
 # api_key_file = "/absolute/path/to/key"
 
@@ -472,33 +472,6 @@ pub enum Command {
         #[arg(long, default_value = "hook-session")]
         session_id: String,
     },
-    /// Inspect local ML stack state and unlearn episodic VSA rows.
-    Ml {
-        /// ML subcommand.
-        #[command(subcommand)]
-        command: MlCommand,
-    },
-    /// Run Dream-Cycle rule compilation and inspect ASPI-safe pending diff cards (never auto-commits permits).
-    Dream {
-        /// Dream subcommand.
-        #[command(subcommand)]
-        command: DreamCommand,
-    },
-    /// Run the ephemeral idle-burst witness & refresh daemon and exit immediately.
-    Auditd {
-        /// Execute one transactional idle-burst cycle and exit returning resident RAM to 0 MB.
-        #[arg(long)]
-        once: bool,
-        /// Path to local SQLite database.
-        #[arg(long, default_value = "icy.db")]
-        db: PathBuf,
-        /// Active ordinal head family (`logistic` default per Kill-Test E, or `vega`).
-        #[arg(long, value_enum, default_value_t = CliHeadKind::Logistic)]
-        head: CliHeadKind,
-        /// Emit machine-readable JSON report.
-        #[arg(long)]
-        json: bool,
-    },
     /// Amazon Ads guard: offline receipt verification, export, keys, and USB FIDO2 approval.
     Ads {
         /// Amazon Ads guard subcommand.
@@ -524,75 +497,6 @@ pub enum AdsCommand {
     Approve(crate::ads::usb::AdsApproveUsbArgs),
     /// Inspect Amazon Ads changes made outside icy, last full check times, and watch seals.
     OutsideChanges(crate::ads::cli::OutsideChangesArgs),
-}
-
-/// Ordinal head selector accepted by `icy ml status` and `icy auditd`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum CliHeadKind {
-    /// 3-class L2-regularized Logistic Regression baseline (default per Kill-Test E).
-    Logistic,
-    /// Method 6: Micro-Vega 3-well Hamiltonian ordinal head.
-    Vega,
-}
-
-impl From<CliHeadKind> for icy_vega::HeadKind {
-    fn from(kind: CliHeadKind) -> Self {
-        match kind {
-            CliHeadKind::Logistic => Self::LogisticBaseline,
-            CliHeadKind::Vega => Self::MicroVega,
-        }
-    }
-}
-
-/// Subcommands under `icy ml`.
-#[derive(Debug, Subcommand)]
-pub enum MlCommand {
-    /// Print model fingerprints, live RSS, `n_eff` per risk family, active dicts/rules, and active head.
-    Status {
-        /// Path to local SQLite database.
-        #[arg(long, default_value = "icy.db")]
-        db: PathBuf,
-        /// Active ordinal head family (`logistic` default per Kill-Test E, or `vega`).
-        #[arg(long, value_enum, default_value_t = CliHeadKind::Logistic)]
-        head: CliHeadKind,
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Immediately wipe the 512-byte VSA hypervector and mark `unlearned_at` for `<call_id>`.
-    Unlearn {
-        /// Episode `call_id` to unlearn immediately.
-        call_id: String,
-        /// Path to local SQLite database.
-        #[arg(long, default_value = "icy.db")]
-        db: PathBuf,
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-/// Subcommands under `icy dream`.
-#[derive(Debug, Subcommand)]
-pub enum DreamCommand {
-    /// Run Dream-Cycle compilation over local episodes and print ASPI-safe `Pending` diff cards (NEVER auto-commits `permit`).
-    Run {
-        /// Path to local SQLite database.
-        #[arg(long, default_value = "icy.db")]
-        db: PathBuf,
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// List Dream-Cycle proposals and ASPI-safe diff card summaries stored in local SQLite.
-    List {
-        /// Path to local SQLite database.
-        #[arg(long, default_value = "icy.db")]
-        db: PathBuf,
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 /// Subcommands under `icy service`.
@@ -1307,27 +1211,6 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
                     stderr: decision.stderr,
                 })
             }
-        }
-        Command::Ml { command } => match command {
-            MlCommand::Status { db, head, json } => run_ml_status(&db, head.into(), json).await,
-            MlCommand::Unlearn { call_id, db, json } => run_ml_unlearn(&db, &call_id, json).await,
-        },
-        Command::Dream { command } => match command {
-            DreamCommand::Run { db, json } => run_dream_run(&db, json).await,
-            DreamCommand::List { db, json } => run_dream_list(&db, json).await,
-        },
-        Command::Auditd {
-            once,
-            db,
-            head,
-            json,
-        } => {
-            if !once {
-                return Err(LocalError::Cli(
-                    "icy auditd is strictly an ephemeral one-shot daemon; pass `--once`".to_owned(),
-                ));
-            }
-            run_auditd_once(&db, head.into(), json).await
         }
         Command::Ads { command } => execute_ads_command(command).await,
     }
@@ -2324,214 +2207,4 @@ fn short_verdict(v: Verdict) -> &'static str {
         Verdict::Ask => "ASK",
         Verdict::Deny => "DENY",
     }
-}
-
-/// Prints local ML status (`icy ml status`): model fingerprints, RSS, `n_eff` per family,
-/// active tool dicts, dream proposals, and active decision head.
-pub async fn run_ml_status(
-    db_path: &Path,
-    head_kind: icy_vega::HeadKind,
-    as_json: bool,
-) -> LocalResult<String> {
-    let pool = icy_local_stack::open_ml_sqlite_pool(db_path)
-        .await
-        .map_err(|e| LocalError::Cli(format!("failed to open ML SQLite state: {e}")))?;
-    let snapshot = icy_local_stack::query_ml_status(&pool, head_kind)
-        .await
-        .map_err(|e| LocalError::Cli(format!("failed to query ML status: {e}")))?;
-    pool.close().await;
-
-    if as_json {
-        return serde_json::to_string_pretty(&snapshot)
-            .map_err(|e| LocalError::Cli(format!("failed to serialize ML status JSON: {e}")));
-    }
-
-    let mut out = String::new();
-    let _ = writeln!(out, "icy-local ML Status ({})", db_path.display());
-    let _ = writeln!(out, "  active_head:        {}", snapshot.active_head_kind);
-    let _ = writeln!(
-        out,
-        "  model_fingerprints: {}",
-        if snapshot.model_fingerprints.is_empty() {
-            "(none persisted yet)".to_owned()
-        } else {
-            snapshot.model_fingerprints.join(", ")
-        }
-    );
-    let _ = writeln!(
-        out,
-        "  memory_kb:          VmRSS={} VmHWM={}",
-        snapshot
-            .vm_rss_kb
-            .map_or_else(|| "n/a".to_owned(), |v| v.to_string()),
-        snapshot
-            .vm_hwm_kb
-            .map_or_else(|| "n/a".to_owned(), |v| v.to_string())
-    );
-    let _ = writeln!(
-        out,
-        "  episodes:           active={} unlearned={}",
-        snapshot.active_episodes, snapshot.unlearned_episodes
-    );
-    let _ = writeln!(out, "  active_tool_dicts:  {}", snapshot.active_tool_dicts);
-    let _ = writeln!(
-        out,
-        "  dream_proposals:    pending={} approved={} revoked={}",
-        snapshot.dream_proposals_pending,
-        snapshot.dream_proposals_approved,
-        snapshot.dream_proposals_revoked
-    );
-    let _ = writeln!(
-        out,
-        "  burst_witnesses:    {}",
-        snapshot.burst_witnesses_total
-    );
-    let _ = writeln!(out, "  governor_n_eff:");
-    for fam in &snapshot.families {
-        let _ = writeln!(
-            out,
-            "    {:<12} n_eff={:>6.2}  cold_start={}",
-            fam.risk_family, fam.n_eff, fam.in_cold_start
-        );
-    }
-    Ok(out.trim_end().to_owned())
-}
-
-/// Immediately wipes the 512-byte VSA row and stamps `unlearned_at` in SQLite (`icy ml unlearn <call_id>`).
-pub async fn run_ml_unlearn(db_path: &Path, call_id: &str, as_json: bool) -> LocalResult<String> {
-    if call_id.trim().is_empty() {
-        return Err(LocalError::Cli("call_id must not be empty".to_owned()));
-    }
-    let pool = icy_local_stack::open_ml_sqlite_pool(db_path)
-        .await
-        .map_err(|e| LocalError::Cli(format!("failed to open ML SQLite state: {e}")))?;
-    let now_ms = Utc::now().timestamp_millis();
-    let report = icy_local_stack::unlearn_episode_in_sqlite(&pool, call_id, now_ms)
-        .await
-        .map_err(|e| LocalError::Cli(format!("failed to unlearn episode '{call_id}': {e}")))?;
-    pool.close().await;
-
-    if as_json {
-        return serde_json::to_string_pretty(&report)
-            .map_err(|e| LocalError::Cli(format!("failed to serialize unlearn report: {e}")));
-    }
-    if report.rows_affected == 0 {
-        Ok(format!(
-            "No episode found with call_id '{call_id}' in {}",
-            db_path.display()
-        ))
-    } else {
-        Ok(format!(
-            "Unlearned episode '{call_id}' (zeroed 512-byte VSA row, unlearned_at={})",
-            report.unlearned_at_ms
-        ))
-    }
-}
-
-/// Runs Dream-Cycle compilation and prints ASPI-safe `Pending` diff cards (`icy dream run`).
-/// NEVER auto-commits or signs `permit` rules.
-pub async fn run_dream_run(db_path: &Path, as_json: bool) -> LocalResult<String> {
-    let pool = icy_local_stack::open_ml_sqlite_pool(db_path)
-        .await
-        .map_err(|e| LocalError::Cli(format!("failed to open ML SQLite state: {e}")))?;
-    let now_ms = Utc::now().timestamp_millis();
-    let summary = icy_local_stack::run_dream_batch_from_sqlite(&pool, now_ms)
-        .await
-        .map_err(|e| LocalError::Cli(format!("dream cycle failed: {e}")))?;
-    pool.close().await;
-
-    if as_json {
-        return serde_json::to_string_pretty(&summary)
-            .map_err(|e| LocalError::Cli(format!("failed to serialize dream summary: {e}")));
-    }
-
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Dream-Cycle complete (NEVER auto-commits permits; all proposals remain Pending):"
-    );
-    let _ = writeln!(
-        out,
-        "  approved_ask_scanned={} deny_witnesses={} persisted_pending={} rejected={}",
-        summary.approved_ask_episodes_scanned,
-        summary.deny_witnesses_scanned,
-        summary.proposals_persisted_pending,
-        summary.rejected_candidates
-    );
-    for card in &summary.diff_cards_json {
-        let _ = writeln!(out, "{card}");
-    }
-    Ok(out.trim_end().to_owned())
-}
-
-/// Lists Dream-Cycle proposals stored in local SQLite (`icy dream list`).
-pub async fn run_dream_list(db_path: &Path, as_json: bool) -> LocalResult<String> {
-    let pool = icy_local_stack::open_ml_sqlite_pool(db_path)
-        .await
-        .map_err(|e| LocalError::Cli(format!("failed to open ML SQLite state: {e}")))?;
-    let proposals = icy_local_stack::list_dream_proposals_from_sqlite(&pool)
-        .await
-        .map_err(|e| LocalError::Cli(format!("failed to list dream proposals: {e}")))?;
-    pool.close().await;
-
-    if as_json {
-        return serde_json::to_string_pretty(&proposals)
-            .map_err(|e| LocalError::Cli(format!("failed to serialize dream proposals: {e}")));
-    }
-
-    if proposals.is_empty() {
-        return Ok("No Dream-Cycle proposals stored.".to_owned());
-    }
-    let mut out =
-        String::from("PROPOSAL_ID               STATUS    R2_OK  SYMCC  REGR  SIGNED  SUMMARY\n");
-    for p in &proposals {
-        let _ = writeln!(
-            out,
-            "{:<24}  {:<8}  {:<5}  {:<5}  {:<4}  {:<6}  {}",
-            p.proposal_id,
-            p.status.as_str(),
-            p.rule_of_two_ok,
-            p.symcc_ok,
-            p.witness_regressions,
-            p.owner_sig.is_some(),
-            p.canonical_summary
-        );
-    }
-    Ok(out.trim_end().to_owned())
-}
-
-/// Executes one ephemeral `icy-auditd` burst cycle wired with `icy-mdl`, `icy-vega`,
-/// and `icy-dream` (`icy auditd --once`) and exits cleanly.
-pub async fn run_auditd_once(
-    db_path: &Path,
-    head_kind: icy_vega::HeadKind,
-    as_json: bool,
-) -> LocalResult<String> {
-    let pool = icy_local_stack::open_ml_sqlite_pool(db_path)
-        .await
-        .map_err(|e| LocalError::Cli(format!("failed to open ML SQLite state: {e}")))?;
-    let now_ms = Utc::now().timestamp_millis();
-    let active_head = Arc::new(std::sync::RwLock::new(None));
-    let pipeline = icy_local_stack::build_wired_audit_pipeline(
-        icy_auditd::AuditdConfig::default(),
-        head_kind,
-        active_head,
-        Arc::new(icy_auditd::LinuxSystemProbe::default()),
-    );
-    let report = icy_auditd::run_once(&pool, &pipeline, now_ms)
-        .await
-        .map_err(|e| LocalError::Cli(format!("auditd burst failed: {e}")))?;
-    pool.close().await;
-
-    if as_json {
-        return serde_json::to_string_pretty(&report)
-            .map_err(|e| LocalError::Cli(format!("failed to serialize auditd report: {e}")));
-    }
-    Ok(format!(
-        "icy-auditd --once finished (exit_code={}, executed={}, dicts_refreshed={}, dream_persisted={})",
-        report.exit_code,
-        report.executed,
-        report.dicts.dicts_refreshed,
-        report.dream.proposals_persisted
-    ))
 }

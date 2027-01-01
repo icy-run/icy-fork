@@ -6,7 +6,7 @@
 //!   All wildcards (`*`, `?`, `[`, `]`, `**`) are rejected fail-closed.
 //! - **`T2` (Platform-authenticated named sources)**: permits literal scopes plus
 //!   bounded named-source patterns (`upstream__*`, `/root/**`, `*.example.com`,
-//!   `*@example.com`) ONLY when backed by a verified [`PlatformNamedSource`] in
+//!   `*@example.com`) ONLY when backed by a verified [`crate::isolation::PlatformNamedSource`] in
 //!   [`TrustedPromptInput`] and passing Mozilla PSL / traversal checks. Global `*`
 //!   and public-suffix wildcards (e.g. `*.github.io`, `*.com`) are rejected fail-closed.
 //! - **`T3` (Read-only only)**: forbids ANY mutating or egress tool, forbids spend caps,

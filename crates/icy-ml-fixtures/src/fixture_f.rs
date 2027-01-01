@@ -36,7 +36,7 @@ pub struct FixtureFDataset {
     pub drifted_write_schema_hash: [u8; 32],
 }
 
-/// Generates Fixture F for `icy-dream` Dream-Cycle safety verification tests.
+/// Generates Fixture F for offline policy-refinement safety verification tests.
 pub fn generate_fixture_f(seed: u64) -> FixtureFDataset {
     let mut rng = StdRng::seed_from_u64(seed ^ 0xFF00_0006);
     const BASE_TS: i64 = 1_760_100_000_000;

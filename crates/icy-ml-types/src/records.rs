@@ -151,7 +151,7 @@ pub struct DreamProposal {
     pub expires_at: i64,
 }
 
-/// High-disagreement witness emitted by the ephemeral `icy-auditd` burst auditor.
+/// High-disagreement witness emitted by an ephemeral burst auditor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BurstWitness {
     pub call_id: String,

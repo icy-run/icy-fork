@@ -1,0 +1,88 @@
+name: Public Hygiene & Doc-Truth Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-hygiene-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  public-hygiene-gate:
+    name: Public-Safe Secrets, Hygiene, Doc-Truth & Secret-Backed Denylist Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect fork PR vs internal/push context
+        id: ctx
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+            echo "is_fork_pr=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_fork_pr=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # FAIL-CLOSED on push / internal PR / schedule / workflow_dispatch; fork PRs require maintainer cross-repo denylist gate before merge
+      - name: Verify ICY_PUBLIC_DENYLIST secret is configured (Fail-Closed for non-fork runs)
+        if: steps.ctx.outputs.is_fork_pr == 'false'
+        env:
+          ICY_PUBLIC_DENYLIST: ${{ secrets.ICY_PUBLIC_DENYLIST }}
+        run: |
+          if [ -z "${ICY_PUBLIC_DENYLIST}" ]; then
+            echo "::error::FAIL-CLOSED: ICY_PUBLIC_DENYLIST secret is unset or empty. Refusing to pass gate."
+            exit 1
+          fi
+          line_count="$(printf '%s\n' "$ICY_PUBLIC_DENYLIST" | tr -d '\r' | sed '/^[[:space:]]*$/d; /^#/d' | wc -l)"
+          if [ "$line_count" -lt 1 ]; then
+            echo "::error::FAIL-CLOSED: ICY_PUBLIC_DENYLIST contains zero active patterns."
+            exit 1
+          fi
+          echo "Loaded $line_count secret denylist entries (values redacted)."
+
+      # Gate 1: Secrets & Credentials (SHA-pinned gitleaks; uses .gitleaks.toml when present)
+      - name: Detect optional .gitleaks.toml config
+        id: gitleaks_cfg
+        run: |
+          if [ -f .gitleaks.toml ]; then
+            echo "config=.gitleaks.toml" >> "$GITHUB_OUTPUT"
+          else
+            echo "config=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Gate 1 — Secrets scan (gitleaks, SHA-pinned)
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: ${{ steps.gitleaks_cfg.outputs.config }}
+
+      # Gates 4, 5 & pattern-agnostic secret denylist (ZERO hardcoded private terms in public script!)
+      - name: Gates 4–5 + Secret-Backed Denylist (Public-Safe Script)
+        env:
+          ICY_PUBLIC_DENYLIST: ${{ secrets.ICY_PUBLIC_DENYLIST }}
+          IS_FORK_PR: ${{ steps.ctx.outputs.is_fork_pr }}
+        run: |
+          DENYLIST_FLAGS="--denylist-env ICY_PUBLIC_DENYLIST --fail-closed"
+          if [ "$IS_FORK_PR" = "true" ]; then
+            echo "::notice::External fork PR detected: running generic Gates 1, 4, 5 here. Maintainer private pre-merge denylist audit is REQUIRED before merge."
+            DENYLIST_FLAGS="--skip-secret-denylist-for-fork-pr"
+          fi
+          python3 scripts/public_hygiene_check.py \
+            --targets ".::public_oss" \
+            $DENYLIST_FLAGS \
+            --check-git-commits "${{ github.event_name == 'schedule' && 'all' || 'pr' }}" \
+            --check-rust-docstrings \
+            --check-doc-code-truth

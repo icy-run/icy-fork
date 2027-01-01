@@ -2,8 +2,7 @@
 
 //! Frozen shared ML contracts for `icy-local` Tier-0.5 components.
 //!
-//! All Wave 1 crates (`icy-mdl`, `icy-governor`, `icy-vsa`, `icy-esn`, `icy-vega`,
-//! `icy-dream`, `icy-auditd`, `icy-ml-bench`) build strictly against these frozen types
+//! Downstream local ML consumers build strictly against these frozen schema types
 //! and the `Allow < Ask < Deny` monotone verdict lattice from [`icy_types::Verdict`].
 
 pub mod context;

@@ -18,7 +18,7 @@ pub enum RopeTier {
     T3,
 }
 
-/// Structured intent representation lowered deterministically to Cedar v4.16.0 and Dogwood SQL.
+/// Structured intent representation lowered deterministically to Cedar v4.16.0 and temporal SQL.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IntentIR {

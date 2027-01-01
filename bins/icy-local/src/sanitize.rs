@@ -8,7 +8,7 @@
 //! - Uses fixed closed allowlists of icy-defined `error_code`, `reason_code`, and canary
 //!   `encoding_matched` values; anything outside the allowlist becomes `"unknown"`.
 //! - Keyed HMAC-SHA256 labels zeroize key material on drop (`zeroize::Zeroizing`).
-//! - Atomic `0o600` non-symlink file writes via [`crate::keys::create_private_file`].
+//! - Atomic `0o600` non-symlink file writes via `crate::keys::create_private_file`.
 
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -860,7 +860,7 @@ fn extract_reason_prefix(raw: &str) -> &str {
 }
 
 /// Atomically writes `bytes` to `path` with strict `0o600` POSIX permissions via
-/// [`crate::keys::create_private_file`], rejecting symlinks (both target and parent directory)
+/// `crate::keys::create_private_file`, rejecting symlinks (both target and parent directory)
 /// and non-regular files fail-closed.
 pub fn write_private_json_atomic(path: &Path, bytes: &[u8]) -> LocalResult<()> {
     let parent = path

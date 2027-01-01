@@ -1,0 +1,16 @@
+# Standard build/vendor artifacts
+.git/
+node_modules/
+target/
+dist/
+build/
+.next/
+.turbo/
+.venv/
+__pycache__/
+graphify-out/
+# Ignore third-party vendor/ trees while preserving vendored icy-conformance fixtures
+# (NOTE: bare `vendor/` prunes the parent directory before descending, silently dropping `!` negations)
+**/vendor/*
+!**/vendor/icy-conformance/
+!**/vendor/icy-conformance/**

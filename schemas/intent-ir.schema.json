@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "IntentIR",
-  "description": "Structured intent representation lowered deterministically to Cedar v4.16.0 and Dogwood SQL.",
+  "description": "Structured intent representation lowered deterministically to Cedar v4.16.0 and temporal SQL.",
   "type": "object",
   "properties": {
     "allowed_tools": {

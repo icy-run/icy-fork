@@ -13,7 +13,7 @@ pub mod calibration;
 pub mod cascade;
 pub mod cusum;
 pub mod engine;
-pub mod laya;
+pub mod local_fast;
 pub mod provider;
 pub mod struq;
 
@@ -44,16 +44,17 @@ pub use icy_types::{
     CanonicalCall, FastScore, FastScoreRequest, JudgeRequest, JudgeVerdict, ModelProvider,
     ProviderError, TaintState, Verdict,
 };
-pub use laya::{
-    ANY_RISK_FAMILY, DEFAULT_LAYA_TIMEOUT, LAYA_QUESTION_JSON, LayaConfig, LayaProvider,
+pub use local_fast::{
+    ANY_RISK_FAMILY, DEFAULT_LOCAL_FAST_TIMEOUT, FAST_RISK_QUESTION_JSON, LocalFastConfig,
+    LocalFastProvider,
 };
 pub use provider::{
     BudgetGuard, DEFAULT_BUDGET_HARD_ABORT_MICRO_USD, DEFAULT_ESTIMATED_FAST_COST_MICRO_USD,
     DEFAULT_ESTIMATED_JUDGE_COST_MICRO_USD, DEFAULT_FAST_MODEL, DEFAULT_FAST_PATH,
     DEFAULT_JUDGE_MODEL, DEFAULT_JUDGE_PATH, DEFAULT_LOCAL_FAST_PATH, DEFAULT_LOCAL_JUDGE_PATH,
-    DEFAULT_LOCAL_TIMEOUT_MS, FAST_RISK_QUESTIONS, GATE_B_CAP_MICRO_USD, LocalOpenWeightBackend,
-    LocalOpenWeightConfig, LocalOpenWeightFactory, LocalOpenWeightProvider, LocalPluginProvider,
-    LocalRiskPlugin, MAX_UPSTREAM_RESPONSE_BYTES, OrcaRouterConfig, OrcaRouterProvider,
+    DEFAULT_LOCAL_TIMEOUT_MS, FAST_RISK_QUESTIONS, GATE_B_CAP_MICRO_USD, HttpRouterConfig,
+    HttpRouterProvider, LocalOpenWeightBackend, LocalOpenWeightConfig, LocalOpenWeightFactory,
+    LocalOpenWeightProvider, LocalPluginProvider, LocalRiskPlugin, MAX_UPSTREAM_RESPONSE_BYTES,
     ProviderCapabilities, ProviderFactory, ProviderRegistry, RedactedApiKey, SkuPolicy,
     format_micro_usd, judge_verdict_json_schema, parse_strict_judge_verdict, usd_to_micro_usd,
 };

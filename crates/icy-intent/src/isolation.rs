@@ -8,7 +8,7 @@
 //!
 //! This module enforces the invariant at the Rust type level:
 //! - [`TrustedPromptInput`] has strictly private fields, a private unconstructible
-//!   [`SealedToken`], NO `Deserialize`, NO `Default`, and NO `From`/`Into`/`TryFrom`
+//!   `SealedToken`, NO `Deserialize`, NO `Default`, and NO `From`/`Into`/`TryFrom`
 //!   conversions from [`UntrustedObservation`] or raw strings.
 //! - [`UntrustedObservation`] intentionally omits `AsRef<str>`, `Deref<Target = str>`,
 //!   `Display`, and `Into<String>` so untrusted payloads cannot silently coerce into
@@ -650,7 +650,7 @@ impl PlatformNamedSource {
 /// 4. Optional [`PlatformNamedSource`] entries for ROPE `T2`
 ///
 /// **Type-Level Security Guarantees:**
-/// - All fields are private (including an unconstructible private [`SealedToken`]).
+/// - All fields are private (including an unconstructible private `SealedToken`).
 /// - Does NOT implement `Deserialize`, `Default`, `From<UntrustedObservation>`,
 ///   `TryFrom<UntrustedObservation>`, `From<String>`, or `From<&str>`.
 /// - Immutable after construction: no setters or mutable getters exist.

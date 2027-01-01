@@ -1,7 +1,7 @@
 //! Deterministic plain-English back-translation and ambiguity scoring for compiled
-//! [`IntentIR`] grants.
+//! [`icy_types::IntentIR`] grants.
 //!
-//! Renders strictly from the validated [`IntentIR`] and verified [`TrustedPromptInput`]
+//! Renders strictly from the validated [`icy_types::IntentIR`] and verified [`TrustedPromptInput`]
 //! metadata—NEVER from untrusted observations or agent-written justification prose.
 //! Produces an immutable SHA-256 digest and [`AuditRow`] / [`IntentAuditRecord`] for
 //! audit logging and owner review whenever `ambiguity_score >= ambiguity_threshold`.

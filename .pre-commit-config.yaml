@@ -1,0 +1,14 @@
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.24.2
+    hooks:
+      - id: gitleaks
+        args: ["--config=.gitleaks.toml"]
+  - repo: local
+    hooks:
+      - id: icy-public-hygiene-gate
+        name: icy Public-Safe Hygiene & Doc-Truth Pre-Commit Gate
+        entry: python3 scripts/public_hygiene_check.py --staged --check-rust-docstrings --check-doc-code-truth
+        language: system
+        pass_filenames: true
+        stages: [pre-commit]

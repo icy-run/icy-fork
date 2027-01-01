@@ -2,8 +2,8 @@
 //!
 //! Security & operational invariants:
 //! - Strictly read-only: NEVER creates, modifies, or deletes any user config, key, or database file.
-//! - Inspects standard client config locations for Claude Code, Cursor, Codex, Hermes, and
-//!   `icy-harness`, classifying each discovered agent/upstream as `PROTECTED`, `INSTALLED_UNSEEN`,
+//! - Inspects standard client config locations for Claude Code, Cursor, Codex, and Hermes,
+//!   classifying each discovered agent/upstream as `PROTECTED`, `INSTALLED_UNSEEN`,
 //!   or `BYPASSING` (with actionable fix hints).
 //! - Verifies local Ed25519 private key permissions (`0600`, non-symlink), SQLite WAL integrity,
 //!   OS confinement availability (Linux Landlock ABI v4+ / seccomp or macOS `sandbox-exec`),
@@ -59,7 +59,7 @@ pub enum CheckStatus {
 /// Coverage finding for one discovered agent harness on the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCoverageFinding {
-    /// Harness identifier (`claude-code`, `cursor`, `codex`, `hermes`, `icy-harness`).
+    /// Harness identifier (`claude-code`, `cursor`, `codex`, `hermes`).
     pub client: String,
     /// Classification (`PROTECTED`, `INSTALLED_UNSEEN`, or `BYPASSING`).
     pub status: AgentCoverageStatus,
@@ -210,7 +210,7 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
     if report.agents.is_empty() {
         let _ = writeln!(
             out,
-            "  (no Claude Code, Cursor, Codex, Hermes, or icy-harness configs detected)"
+            "  (no Claude Code, Cursor, Codex, or Hermes configs detected)"
         );
     } else {
         for finding in &report.agents {
@@ -274,7 +274,7 @@ fn scan_agent_coverage(
     cwd: &Path,
     seen_agents: &BTreeSet<String>,
 ) -> Vec<AgentCoverageFinding> {
-    let specs: [(&str, Vec<PathBuf>, Vec<PathBuf>); 5] = [
+    let specs: [(&str, Vec<PathBuf>, Vec<PathBuf>); 4] = [
         (
             "claude-code",
             vec![
@@ -308,14 +308,6 @@ fn scan_agent_coverage(
                 home.join(".hermes").join("mcp.json"),
             ],
             vec![home.join(".hermes")],
-        ),
-        (
-            "icy-harness",
-            vec![
-                home.join(".icy-harness").join("config.toml"),
-                home.join(".icy-harness").join("mcp.json"),
-            ],
-            vec![home.join(".icy-harness")],
         ),
     ];
 

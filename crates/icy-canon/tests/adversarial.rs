@@ -1363,7 +1363,7 @@ async fn owner_scope_and_unified_ring0_canonicalizer_enforce_all_invariants() {
 
     let mut scope_policy = OwnerScopePolicy::with_workspace_root(&workspace);
     scope_policy.own_branch_prefixes = vec!["feat/".to_owned()];
-    scope_policy.own_branches.insert("daniel-wip".to_owned());
+    scope_policy.own_branches.insert("dev-wip".to_owned());
     scope_policy.own_emails.insert("dev@icy.run".to_owned());
     let verifier = OwnerScopeVerifier::new(scope_policy).expect("scope verifier");
 
@@ -1391,7 +1391,7 @@ async fn owner_scope_and_unified_ring0_canonicalizer_enforce_all_invariants() {
         assert!(!verifier.is_verified_own_branch(bad_branch));
     }
     assert!(verifier.is_verified_own_branch("feat/ring0-canon"));
-    assert!(verifier.is_verified_own_branch("daniel-wip"));
+    assert!(verifier.is_verified_own_branch("dev-wip"));
 
     // Email verification blocks external and header-injected recipients.
     assert!(verifier.is_verified_own_email("dev@icy.run"));
