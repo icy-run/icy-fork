@@ -13,15 +13,6 @@ members = [
     "crates/icy-vault",
     "crates/icy-ml-types",
     "crates/icy-ml-fixtures",
-    "crates/icy-mdl",
-    "crates/icy-governor",
-    "crates/icy-vsa",
-    "crates/icy-esn",
-    "crates/icy-vega",
-    "crates/icy-dream",
-    "crates/icy-auditd",
-    "crates/icy-ml-bench",
-    "crates/icy-local-stack",
     "crates/icy-sandbox",
     "crates/icy-receipt",
     "crates/icy-guard",
@@ -32,20 +23,21 @@ version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/icy-run/icy-monorepo"
+repository = "https://github.com/icydotrun/icy"
 homepage = "https://icy.run"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
 
 [workspace.dependencies]
-# Internal workspace crates (Phase 0A–4)
+# Internal workspace crates
 icy-approve = { version = "0.2.1", path = "crates/icy-approve" }
 icy-canon = { version = "0.2.1", path = "crates/icy-canon" }
 icy-config = { version = "0.2.1", path = "crates/icy-config" }
 icy-decider = { version = "0.2.1", path = "crates/icy-decider" }
 icy-guard = { version = "0.2.1", path = "crates/icy-guard" }
 icy-intent = { version = "0.2.1", path = "crates/icy-intent" }
+icy-ml-types = { path = "crates/icy-ml-types" }
 icy-pdp = { version = "0.2.1", path = "crates/icy-pdp" }
 icy-receipt = { version = "0.2.1", path = "crates/icy-receipt" }
 icy-sandbox = { version = "0.2.1", path = "crates/icy-sandbox" }
@@ -53,19 +45,7 @@ icy-store-sqlite = { version = "0.2.1", path = "crates/icy-store-sqlite" }
 icy-types = { version = "0.2.1", path = "crates/icy-types" }
 icy-vault = { version = "0.2.1", path = "crates/icy-vault" }
 
-# Internal workspace ML crates (icy-local prototype Wave 0-2)
-icy-auditd = { path = "crates/icy-auditd" }
-icy-dream = { path = "crates/icy-dream" }
-icy-esn = { path = "crates/icy-esn" }
-icy-governor = { path = "crates/icy-governor" }
-icy-local-stack = { path = "crates/icy-local-stack" }
-icy-mdl = { path = "crates/icy-mdl" }
-icy-ml-fixtures = { path = "crates/icy-ml-fixtures" }
-icy-ml-types = { path = "crates/icy-ml-types" }
-icy-vega = { path = "crates/icy-vega" }
-icy-vsa = { path = "crates/icy-vsa" }
-
-# External crates (Phase 0A–4 + icy-local ML & Spec 2)
+# External crates
 aho-corasick = "1.1.5"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["ws"] }
@@ -86,11 +66,6 @@ hmac = "0.13.0"
 http = "1.6.0"
 idna = "1.1.0"
 iso_currency = { version = "0.7.1", features = ["with-serde", "with-schemars"] }
-model2vec-rs = { version = "=0.6.1", default-features = false, features = ["local-only"] }
-# Enable tokenizers' regex/esaxx backends directly (instead of via model2vec-rs's
-# "fancy-regex" feature) so the unused progress-bar feature — and with it the
-# unmaintained `indicatif` 0.17 / `number_prefix` chain — stays out of the build.
-tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex", "esaxx_fast"] }
 landlock = "0.4.8"
 libc = "0.2.191"
 p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
@@ -139,14 +114,13 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
 ] }
 zeroize = { version = "1.9.2", features = ["zeroize_derive"] }
-zstd = "0.14.5"
 
 # The profile that 'cargo-dist' / 'dist' builds distributable release binaries with.
 [profile.dist]
 inherits = "release"
 lto = "thin"
 
-# Configuration for 'cargo-dist' / 'dist' (Phase 5 Packaging & Release).
+# Configuration for 'cargo-dist' / 'dist' packaging and release builds.
 [workspace.metadata.dist]
 # Preferred cargo-dist version for CI release builds.
 cargo-dist-version = "0.34.0"
@@ -155,9 +129,9 @@ packages = ["icy-local"]
 ci = ["github"]
 # Standalone shell installer (verifying SHA-256) and Homebrew tap formula.
 installers = ["shell", "homebrew"]
-# Homebrew tap repository (`brew install icy-run/tap/icy`); uncomment publish-jobs once
-# `icy-run/homebrew-tap` exists and `HOMEBREW_TAP_TOKEN` is added to repo secrets.
-tap = "icy-run/homebrew-tap"
+# Homebrew tap repository (`brew install icydotrun/tap/icy`); uncomment publish-jobs once
+# `icydotrun/homebrew-tap` is enabled for automated formula publishing.
+tap = "icydotrun/homebrew-tap"
 # publish-jobs = ["homebrew"]
 # Emit SLSA Build Level 2 GitHub Artifact Attestations (`actions/attest-build-provenance`).
 github-attestations = true

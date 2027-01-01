@@ -219,7 +219,7 @@ pub enum TemporalBindParam {
 
 /// Deterministically lowered sliding-window temporal predicate ready for SQLite execution.
 ///
-/// Contains ZERO runtime MFOTL/Dogwood interpretation: `sql` is a strictly read-only
+/// Contains ZERO runtime temporal-rule interpretation: `sql` is a strictly read-only
 /// `SELECT COUNT(*) FROM events WHERE ...` query with `?1, ?2, ...` positional placeholders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoweredTemporalQuery {

@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 #
-# Multi-stage hardened sidecar container for `icy-local` (binary: `icy`) — Hermes VPS sidecar.
+# Multi-stage hardened sidecar container for `icy-local` (binary: `icy`).
 #
-# Build from the monorepo root:
+# Build from the repository root:
 #   docker build -f bins/icy-local/Dockerfile -t icy-local:local .
 #
 # Notes on static musl compilation:
@@ -60,7 +60,7 @@ FROM ${DISTROLESS_IMAGE} AS runtime
 
 LABEL org.opencontainers.image.title="icy-local" \
       org.opencontainers.image.description="Local-first, fail-closed MCP security gateway sidecar (icy)" \
-      org.opencontainers.image.source="https://github.com/icy-run/icy-monorepo" \
+      org.opencontainers.image.source="https://github.com/icydotrun/icy" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
 COPY --from=builder --chown=root:root --chmod=0555 /src/target/x86_64-unknown-linux-musl/release/icy /usr/local/bin/icy

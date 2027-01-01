@@ -676,7 +676,7 @@ async fn admin_erase_enforces_owner_auth_origin_guard_and_strict_input_validatio
         "not-an-email",
         "alice@localhost",
         "josé@example.test",
-        "alice@münchen.de",
+        "alice@münchen.example",
     ] {
         let r = h
             .client
@@ -1462,7 +1462,12 @@ async fn offline_cli_rejects_invalid_recipient_before_creating_any_files() {
     let db_path = dir.path().join("icy.db");
     let key_dir = dir.path().join("keys");
 
-    for bad in ["", "not-an-email", "josé@example.com", "alice@münchen.de"] {
+    for bad in [
+        "",
+        "not-an-email",
+        "josé@example.com",
+        "alice@münchen.example",
+    ] {
         assert!(
             run_erase_recipient(bad, false, &db_path, Some(&key_dir), None, None)
                 .await

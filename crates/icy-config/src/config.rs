@@ -617,8 +617,8 @@ pub enum DeciderMode {
     Enforce,
 }
 
-/// `[decider]`: the semantic decider. Laya scores every call on this machine; unclear calls go to a
-/// second judge at `base_url`.
+/// `[decider]`: the semantic decider. A local fast classifier scores every call on this machine;
+/// unclear calls go to a second judge at `base_url`.
 ///
 /// An unclear call sends its arguments, tool descriptions and recent untrusted tool output to
 /// `base_url`, so this needs `[sealed_handles] enabled = true` to replace secrets first. The
@@ -628,12 +628,12 @@ pub enum DeciderMode {
 pub struct DeciderSettings {
     /// `"off"`, `"shadow"` or `"enforce"`.
     pub mode: DeciderMode,
-    /// Address of `laya-serve` on this machine, such as `http://127.0.0.1:8000`.
-    pub laya_url: Option<String>,
-    /// Laya checkpoint to use, by the name `laya-serve` knows it.
-    pub laya_model: Option<String>,
-    /// Absolute path of the file that holds `laya-serve`'s `LAYA_API_KEY`, if it has one.
-    pub laya_key_file: Option<PathBuf>,
+    /// Address of the local fast-tier scoring server on this machine, such as `http://127.0.0.1:8000`.
+    pub fast_url: Option<String>,
+    /// Local fast-tier checkpoint/model name served at `fast_url`.
+    pub fast_model: Option<String>,
+    /// Absolute path of the file that holds the local fast-tier server's bearer API key, if it has one.
+    pub fast_key_file: Option<PathBuf>,
     /// Second judge's address; `https://`, or `http://` on this machine only.
     pub base_url: Option<String>,
     /// Absolute path of the file that holds the second judge's API key. Never the key itself.
@@ -1637,16 +1637,16 @@ impl IcyConfig {
         }
         let fail = |msg: &str| Err(ConfigError::Validation(format!("decider.{msg}")));
         let on_this_machine = ["http://127.0.0.1:", "http://[::1]:"];
-        if !cfg.laya_url.as_ref().is_some_and(|url| {
+        if !cfg.fast_url.as_ref().is_some_and(|url| {
             on_this_machine.iter().any(|p| url.starts_with(p)) && !url.contains('@')
         }) {
-            return fail("laya_url must be http://127.0.0.1:<port> unless mode is 'off'");
+            return fail("fast_url must be http://127.0.0.1:<port> unless mode is 'off'");
         }
-        if cfg.laya_model.as_ref().is_none_or(|m| m.trim().is_empty()) {
-            return fail("laya_model is required unless mode is 'off'");
+        if cfg.fast_model.as_ref().is_none_or(|m| m.trim().is_empty()) {
+            return fail("fast_model is required unless mode is 'off'");
         }
-        if cfg.laya_key_file.as_ref().is_some_and(|p| !p.is_absolute()) {
-            return fail("laya_key_file must be an absolute path");
+        if cfg.fast_key_file.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return fail("fast_key_file must be an absolute path");
         }
         let Some(url) = &cfg.base_url else {
             return fail("base_url is required unless mode is 'off'");

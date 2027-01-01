@@ -72,14 +72,13 @@ pub use icy_vault::{
 
 pub use crate::ads::{AdsGatewayOptions, AdsService, AdsStartupRecoveryReport};
 pub use crate::cli::{
-    AdsCommand, Cli, CliFreezeScope, CliHeadKind, CliVerdict, Command, DreamCommand,
-    ErasureLogCommand, IncidentCommand, InitOutput, LogCommand, LoginOutput, MlCommand, PinCommand,
-    STARTER_ICY_TOML, ServiceCommand, StagedCommand, ToolsCommand, build_incident_filter,
-    execute_cli, format_erasure_report, format_erasure_verify_output, format_init_output,
-    generate_agent_token, run_auditd_once, run_doctor, run_dream_list, run_dream_run,
+    AdsCommand, Cli, CliFreezeScope, CliVerdict, Command, ErasureLogCommand, IncidentCommand,
+    InitOutput, LogCommand, LoginOutput, PinCommand, STARTER_ICY_TOML, ServiceCommand,
+    StagedCommand, ToolsCommand, build_incident_filter, execute_cli, format_erasure_report,
+    format_erasure_verify_output, format_init_output, generate_agent_token, run_doctor,
     run_erase_recipient, run_freeze_command, run_init, run_init_with_options, run_log_local,
-    run_login, run_mcp_admin, run_ml_status, run_ml_unlearn, run_pin_refresh, run_selftest,
-    run_staged_clear, run_up, run_verify_erasure_log, run_verify_erasure_log_with_options,
+    run_login, run_mcp_admin, run_pin_refresh, run_selftest, run_staged_clear, run_up,
+    run_verify_erasure_log, run_verify_erasure_log_with_options,
 };
 pub use crate::decider::{
     DeciderOutcome, IcyDeciderAdapter, NoopDecider, SemanticDecider, decider_from_settings,

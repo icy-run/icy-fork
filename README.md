@@ -6,7 +6,7 @@
 
 <p align="center">
   icy is an open-source Rust gateway for AI agents.<br>
-  It allows, asks or denies every tool call sent through it, in 3–4 ms, and no prompt can change its rules.
+  It allows, asks or denies every tool call sent through it with low single-digit millisecond loopback overhead, and no prompt can change its rules.
 </p>
 
 <p align="center">

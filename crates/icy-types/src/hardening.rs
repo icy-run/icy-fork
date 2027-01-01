@@ -133,7 +133,7 @@ pub enum AskTimeoutBehavior {
 #[serde(deny_unknown_fields)]
 pub struct AgentIdentity {
     pub agent_id: String,
-    /// Only trusted harnesses (`icy-harness`, verified runners) may rotate `X-Icy-Task`.
+    /// Only trusted harnesses (verified agent runners) may rotate `X-Icy-Task`.
     pub trusted_harness: bool,
 }
 

@@ -62,11 +62,11 @@ struct Provider {
     judge: Arc<Mutex<Option<String>>>,
 }
 
-/// Answers like `laya-serve` 0.6.0.
-async fn laya(State(p): State<Provider>, Json(req): Json<Value>) -> Json<Value> {
+/// Answers like a local fast-tier batch scoring server.
+async fn local_fast(State(p): State<Provider>, Json(req): Json<Value>) -> Json<Value> {
     let score = *p.score.lock().unwrap();
     let result = json!({
-        "model": "laya-rl-agent",
+        "model": "local-fast-classifier",
         "answers": { "risk": {
             "type": "choice", "choice": "none", "confidence": 0.5, "answer_confidence": 0.5,
             "probabilities": {
@@ -116,7 +116,7 @@ impl Harness {
         };
         let provider_url = spawn(
             Router::new()
-                .route("/v1/systemone/batch", post(laya))
+                .route("/v1/systemone/batch", post(local_fast))
                 .route("/v1/chat/completions", post(judge))
                 .with_state(provider.clone()),
         )
@@ -138,8 +138,8 @@ enabled = true
 
 [decider]
 mode = "{mode}"
-laya_url = "{provider_url}"
-laya_model = "icy-risk"
+fast_url = "{provider_url}"
+fast_model = "icy-risk"
 base_url = "{provider_url}"
 api_key_file = '{}'
 
@@ -300,7 +300,7 @@ fn settings_fail_closed() {
     } else {
         "/nonexistent/key"
     };
-    let good = "mode = \"shadow\"\nlaya_url = \"http://127.0.0.1:8000\"\nlaya_model = \"icy-risk\"\nbase_url = \"https://provider.example\"\napi_key_file = \"MISSING\""
+    let good = "mode = \"shadow\"\nfast_url = \"http://127.0.0.1:8000\"\nfast_model = \"icy-risk\"\nbase_url = \"https://provider.example\"\napi_key_file = \"MISSING\""
         .replace("MISSING", missing);
     let good = good.as_str();
     let cfg = parse(true, good).expect("valid");
@@ -317,8 +317,8 @@ fn settings_fail_closed() {
         ),
         good.replace(missing, "key"),
         good.replace("shadow", "allow"),
-        good.replace("http://127.0.0.1:8000", "https://laya.example"),
-        good.replace("http://127.0.0.1:8000", "http://127.0.0.1:1@laya.example"),
+        good.replace("http://127.0.0.1:8000", "https://fast.example"),
+        good.replace("http://127.0.0.1:8000", "http://127.0.0.1:1@fast.example"),
         good.replace("icy-risk", " "),
         format!("{good}\nmodel = \"other\""),
         "mode = \"enforce\"".to_owned(),

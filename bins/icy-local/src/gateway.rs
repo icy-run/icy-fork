@@ -4,7 +4,7 @@
 //! 1. **Freeze latch** (`FreezeLatch::check`) — immediately blocks matching `Global`/`Device`/`Agent`/`Session` freezes with `Verdict::Deny`.
 //! 2. **JSON-RPC single-request gate & upstream pin lookup** (`icy-canon` + `UpstreamManager`).
 //! 3. **Ring-0 canonicalization** (`Ring0Canonicalizer::canonicalize_call` — filesystem `openat2`, URL/PSL/SSRF, exact `Decimal` spend, MCP schema pin & rug-pull verification).
-//! 4. **Policy evaluation** (`PdpEngine::evaluate` — Cedar v4.16.0 + Dogwood SQLite temporal queries + 2-axis taint + Rule-of-Two; ZERO hot-path SMT).
+//! 4. **Policy evaluation** (`PdpEngine::evaluate` — Cedar v4.16.0 + compiled SQLite temporal queries + 2-axis taint + Rule-of-Two; ZERO hot-path SMT).
 //! 5. **Optional semantic decider hook** (`SemanticDecider` — Phase 3 extension preserving `max(ring0, pdp, decider)`).
 //! 6. **Approval controller** (`ApprovalController` — 15-min fatigue cap, ASPI-safe `ApprovalEvent` over WSS, Ed25519 + `body_sha256` verification, fail-closed timeout/disconnect/freeze → `Deny`).
 //! 7. **Forward allowed call → taint return payload & artifacts → record event & spend in SQLite → commit monotone `AuditRow` + enqueue async `AuditBatch`**.
